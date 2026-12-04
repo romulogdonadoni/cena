@@ -1,0 +1,21 @@
+[package]
+name = "kit"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "shadcn/ui-style design system for egui: tokens, components, Lucide icons and the Geist font"
+license = "MIT"
+publish = false
+
+[dependencies]
+egui.workspace = true
+# Color emoji (COLR/bitmap glyphs, e.g. Segoe UI Emoji found by eframe's system font provider).
+epaint = { version = "0.37.0", default-features = false, features = ["color_fonts"] }
+lucide-icons.workspace = true
+serde.workspace = true
+# Lottie: velato parses and animates, vello_cpu rasterizes (pure Rust, no GPU or C++).
+velato = { version = "0.12", default-features = false }
+vello_cpu = { version = "0.4", default-features = false, features = ["std", "u8_pipeline"] }
+
+[dev-dependencies]
+png = "0.18"

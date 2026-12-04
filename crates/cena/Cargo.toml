@@ -1,0 +1,37 @@
+[package]
+name = "cena"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Cena: a viewer for finished pixel-art sprites and their maps, and a scene builder on the isometric grid"
+license = "MIT"
+publish = false
+
+[dependencies]
+kit = { path = "../kit" }
+# Without the default "accesskit": with an accessibility client running (a screen reader and the like), undocking
+# a tab (egui_stack) sent a node without a parent to the Windows adapter and the app closed (accesskit_consumer,
+# iterators.rs:558).
+eframe = { version = "0.37.0", default-features = false, features = [
+    "clipboard",
+    "default_fonts",
+    "links",
+    "persistence",
+    "system_fonts",
+    "wayland",
+    "wgpu",
+    "x11",
+] }
+serde.workspace = true
+# float_roundtrip: the camera vectors come back exact from JSON (the composite must match the pipeline pixel for pixel)
+serde_json = { version = "1", features = ["float_roundtrip"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.18"
+egui_stack = { version = "0.32", features = ["serde"] }
+log = "0.4"
+env_logger = "0.11"
+# Installer and automatic updates (GitHub Releases). Pinned: scripts/release.ps1 needs vpk at the same version.
+velopack = "=1.2.161"
+
+[build-dependencies]
+winresource = "0.1.34"

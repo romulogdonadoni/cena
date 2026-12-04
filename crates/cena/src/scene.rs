@@ -1,0 +1,536 @@
+//! Scene (items on the grid), pack library, screen position and the colors of each map.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::light::{LightColor, Lighting};
+use crate::composite::{self, Placed, Composite, Options};
+use crate::pack::{self, Camera, Pack, Sprite};
+
+/// A scene item: a sprite from a pack, at a grid position (x, y and height steps).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Item {
+    pub pack: String,
+    pub sprite: String,
+    pub pos: [i32; 3],
+    /// Hidden in the hierarchy: stays in the scene (and in the file) but is not composed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// This object's settings in the inspector (own light, shadow, animation). Defaults are not written to the file.
+    #[serde(default, skip_serializing_if = "ItemSettings::is_default")]
+    pub settings: ItemSettings,
+}
+
+impl Item {
+    pub fn fresh(pack: impl Into<String>, sprite: impl Into<String>, pos: [i32; 3]) -> Self {
+        Self {
+            pack: pack.into(),
+            sprite: sprite.into(),
+            pos,
+            hidden: false,
+            settings: ItemSettings::default(),
+        }
+    }
+}
+
+/// Settings of a scene object, made in the inspector with it selected.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ItemSettings {
+    /// Lit object (candle, lamp, screen): lights its surroundings.
+    pub light_on: bool,
+    /// Multiplies the strength of the lit object's light (the global one is in the Light tab).
+    pub light_strength: f32,
+    /// Multiplies the range of the lit object's light.
+    pub light_range: f32,
+    /// Light color; `None` = the object's own (the flame's, the neon's).
+    pub light_color: Option<LightColor>,
+    /// Casts shadow on the others (object-on-object shadow, from the sun and from point lights).
+    pub casts_shadow: bool,
+    /// Receives the scene light; when off, it stays as it came out of the finishing pass.
+    pub receives_light: bool,
+    /// Animation speed (1 = the pack's; 0 = stopped on the phase-offset frame).
+    pub anim_speed: f32,
+    /// Animation phase offset in seconds (two identical candles don't flicker in sync).
+    pub anim_phase: f32,
+}
+
+impl Default for ItemSettings {
+    fn default() -> Self {
+        Self {
+            light_on: true,
+            light_strength: 1.0,
+            light_range: 1.0,
+            light_color: None,
+            casts_shadow: true,
+            receives_light: true,
+            anim_speed: 1.0,
+            anim_phase: 0.0,
+        }
+    }
+}
+
+impl ItemSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The items as composed at time `t` (seconds): a hidden one drops out (empty sprite, does not resolve) and an animated
+/// one becomes the frame for that time. The list has the same length and order as `items` (pixel indices still
+/// hold for the selection). Also returns the frame signature (changes when any frame changes) and whether anything is animated.
+pub fn effective_items(lib: &Library, items: &[Item], t: f64) -> (Vec<Item>, Vec<u16>, bool) {
+    let mut out = Vec::with_capacity(items.len());
+    let mut signature = Vec::new();
+    let mut animated = false;
+    for it in items {
+        let mut e = it.clone();
+        if it.hidden {
+            e.sprite.clear();
+        } else if let Some(s) = lib.sprite(it)
+            && s.frames.len() > 1
+            && s.fps > 0.0
+        {
+            let a = &it.settings;
+            let tt = t * a.anim_speed.max(0.0) as f64 + a.anim_phase as f64;
+            let q = ((tt * s.fps as f64).floor() as i64).rem_euclid(s.frames.len() as i64) as usize;
+            e.sprite = s.frames[q].clone();
+            signature.push(q as u16);
+            animated = true;
+        }
+        out.push(e);
+    }
+    (out, signature, animated)
+}
+
+/// The `.cena.json` file.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct SceneFile {
+    pub format_version: u32,
+    pub name: String,
+    pub items: Vec<Item>,
+    /// Scene lighting (older files don't have it: the finishing-pass lighting is used).
+    #[serde(default)]
+    pub lighting: Option<Lighting>,
+}
+
+pub fn save_scene(path: &Path, name: &str, items: &[Item], il: &Lighting) -> Result<(), String> {
+    let a = SceneFile {
+        format_version: 1,
+        name: name.to_owned(),
+        items: items.to_vec(),
+        lighting: Some(il.clone()),
+    };
+    let txt = serde_json::to_string_pretty(&a).map_err(|e| e.to_string())?;
+    std::fs::write(path, txt).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn open_file(path: &Path) -> Result<SceneFile, String> {
+    let txt = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let a: SceneFile = serde_json::from_str(&txt).map_err(|e| format!("{}: {e}", path.display()))?;
+    if a.format_version != 1 {
+        return Err(format!("formato {} não suportado", a.format_version));
+    }
+    Ok(a)
+}
+
+#[derive(Default)]
+pub struct Library {
+    pub root: PathBuf,
+    pub packs: Vec<Pack>,
+    pub errors: Vec<String>,
+}
+
+impl Library {
+    pub fn open_file(root: &Path) -> Self {
+        let mut b = Library {
+            root: root.to_path_buf(),
+            ..Default::default()
+        };
+        for d in pack::list_packs(root) {
+            match pack::load(&d) {
+                Ok(p) => b.packs.push(p),
+                Err(e) => b.errors.push(e),
+            }
+        }
+        b
+    }
+
+    pub fn pack(&self, name: &str) -> Option<usize> {
+        self.packs.iter().position(|p| p.name == name)
+    }
+
+    pub fn resolve(&self, it: &Item) -> Option<(usize, usize)> {
+        let p = self.pack(&it.pack)?;
+        Some((p, self.packs[p].sprite(&it.sprite)?))
+    }
+
+    pub fn sprite(&self, it: &Item) -> Option<&Sprite> {
+        self.resolve(it).map(|(p, s)| &self.packs[p].sprites[s])
+    }
+
+    /// The library camera (all packs use the same one; the first pack's is used).
+    pub fn camera(&self) -> Option<&Camera> {
+        self.packs.first().map(|p| &p.camera)
+    }
+
+    /// Items of a pack's original scene.
+    pub fn original_scene(&self, p: usize) -> Vec<Item> {
+        let pk = &self.packs[p];
+        pk.scene
+            .iter()
+            .map(|i| Item::fresh(pk.name.clone(), i.sprite.clone(), i.pos))
+            .collect()
+    }
+}
+
+/// Displacement in meters of a grid position.
+/// Item snapping: a module piece (floor, wall, door) moves module by module (16 steps); everything else, step by step.
+pub fn snap_step(lib: &Library, it: &Item) -> i32 {
+    match lib.resolve(it) {
+        Some((p, s)) if !lib.packs[p].sprites[s].module.is_empty() => lib.packs[p].module_steps.max(1),
+        _ => 1,
+    }
+}
+
+/// Snaps x and y to the nearest multiple of `n` (module anchors sit on multiples of the module).
+pub fn snap(pos: [i32; 3], n: i32) -> [i32; 3] {
+    if n <= 1 {
+        return pos;
+    }
+    let r = |v: i32| ((v as f64 / n as f64).round() as i32) * n;
+    [r(pos[0]), r(pos[1]), pos[2]]
+}
+
+pub fn meters(pk: &Pack, pos: [i32; 3]) -> [f64; 3] {
+    [
+        pos[0] as f64 * pk.step.h,
+        pos[1] as f64 * pk.step.h,
+        pos[2] as f64 * pk.step.v,
+    ]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Corner of the sprite on the global pixel grid and the depth offset, for the item at position `pos`.
+pub fn placement(pk: &Pack, s: &Sprite, pos: [i32; 3]) -> (i32, i32, f32, [f64; 3]) {
+    let d = meters(pk, pos);
+    let c = &pk.camera;
+    (
+        s.ox + (dot(d, c.xa) * c.ppm).round() as i32,
+        s.oy + (-dot(d, c.ya) * c.ppm).round() as i32,
+        dot(d, c.cam_z) as f32,
+        d,
+    )
+}
+
+/// Item pivot in the world (meters): grid point at the center of the base.
+pub fn world_pivot(pk: &Pack, s: &Sprite, pos: [i32; 3]) -> [f64; 3] {
+    let d = meters(pk, pos);
+    [s.pivot[0] + d[0], s.pivot[1] + d[1], s.pivot[2] + d[2]]
+}
+
+/// Item box in the world (min and max x, y, z).
+pub fn world_bbox(pk: &Pack, s: &Sprite, pos: [i32; 3]) -> [f64; 6] {
+    let d = meters(pk, pos);
+    let c = s.bbox;
+    [
+        c[0] + d[0],
+        c[1] + d[1],
+        c[2] + d[2],
+        c[3] + d[0],
+        c[4] + d[1],
+        c[5] + d[2],
+    ]
+}
+
+/// The item's sprite rotated `quarter_turns` × 90° (positive = counterclockwise seen from above). `None` if it does not rotate.
+/// The 4 orientations rotate around the same pivot, so the grid position does not change.
+pub fn rotated(lib: &Library, it: &Item, quarter_turns: i32) -> Option<String> {
+    let s = lib.sprite(it)?;
+    if s.rotations.len() != 4 {
+        return None;
+    }
+    let i = s.rotations.iter().position(|r| *r == s.id)? as i32;
+    Some(s.rotations[(i + quarter_turns).rem_euclid(4) as usize].clone())
+}
+
+/// Height step that brings the item's base to the floor (a base already less than 2 cm from the floor counts as on the floor).
+pub fn floor_elevation(pk: &Pack, s: &Sprite) -> i32 {
+    if s.bbox[2].abs() < 0.02 {
+        0
+    } else {
+        (-s.bbox[2] / pk.step.v).round() as i32
+    }
+}
+
+/// How far one step in x, in y and in height moves on screen (pixels).
+pub fn screen_steps(pk: &Pack) -> [[f64; 2]; 3] {
+    let c = &pk.camera;
+    [[1, 0, 0], [0, 1, 0], [0, 0, 1]].map(|e| {
+        let d = meters(pk, e);
+        [dot(d, c.xa) * c.ppm, -dot(d, c.ya) * c.ppm]
+    })
+}
+
+/// Floor steps (x, y) that best approximate a screen displacement (dx, dy).
+pub fn floor_steps(st: &[[f64; 2]; 3], dx: f64, dy: f64) -> [i32; 2] {
+    plane_steps(st, 0, 1, dx, dy)
+}
+
+/// Steps along axes `i` and `j` (0 = x, 1 = y, 2 = height) that best approximate a screen displacement (dx, dy).
+pub fn plane_steps(st: &[[f64; 2]; 3], i: usize, j: usize, dx: f64, dy: f64) -> [i32; 2] {
+    let (ex, ey) = (st[i], st[j]);
+    let det = ex[0] * ey[1] - ex[1] * ey[0];
+    if det.abs() < 1e-9 {
+        return [0, 0];
+    }
+    let a = (dx * ey[1] - dy * ey[0]) / det;
+    let b = (ex[0] * dy - ex[1] * dx) / det;
+    [a.round() as i32, b.round() as i32]
+}
+
+/// Composes the scene. Items whose pack or sprite does not exist are left out (their indices are returned in `missing_list`).
+pub fn compose(lib: &Library, items: &[Item], cfg_opts: Options) -> (Composite, Vec<usize>) {
+    let mut col: Vec<Placed> = Vec::with_capacity(items.len());
+    let mut missing_list = Vec::new();
+    for (i, it) in items.iter().enumerate() {
+        match lib.resolve(it) {
+            Some((p, s)) => {
+                let pk = &lib.packs[p];
+                let sp = &pk.sprites[s];
+                let (gx, gy, koff, d) = placement(pk, sp, it.pos);
+                col.push(Placed {
+                    sprite: sp,
+                    casts_shadow: it.settings.casts_shadow,
+                    item: i,
+                    gx,
+                    gy,
+                    koff,
+                    d,
+                });
+            }
+            None => missing_list.push(i),
+        }
+    }
+    let Some(pk) = lib.packs.first() else {
+        return (Composite::empty(), missing_list);
+    };
+    (
+        composite::compose(&pk.camera, &pk.param, &col, cfg_opts),
+        missing_list,
+    )
+}
+
+// ------------------------------------------------------------------ maps
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MapKind {
+    #[default]
+    Final,
+    Normal,
+    Depth,
+    Parts,
+    Materials,
+    Objects,
+    Shadow,
+}
+
+impl MapKind {
+    pub const ALL: [MapKind; 7] = [
+        MapKind::Final,
+        MapKind::Normal,
+        MapKind::Depth,
+        MapKind::Parts,
+        MapKind::Materials,
+        MapKind::Objects,
+        MapKind::Shadow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MapKind::Final => "Final",
+            MapKind::Normal => "Normal",
+            MapKind::Depth => "Profundidade",
+            MapKind::Parts => "Partes",
+            MapKind::Materials => "Materiais",
+            MapKind::Objects => "Objetos",
+            MapKind::Shadow => "Sombra projetada",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            MapKind::Final => "A cena montada, como sai no PNG",
+            MapKind::Normal => "Direção de cada face (x direita, y cima, z para a câmera)",
+            MapKind::Depth => "Mais claro = mais perto da câmera",
+            MapKind::Parts => "Cada peça do modelo numa cor",
+            MapKind::Materials => "Cada material numa cor, igual em todos os objetos",
+            MapKind::Objects => "Cada item da cena numa cor",
+            MapKind::Shadow => "Onde cai a sombra projetada, com a luz atual",
+        }
+    }
+}
+
+fn fnv(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in s.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Stable categorical color for a number (hue by the golden ratio).
+fn categorical(k: u32) -> [u8; 4] {
+    let hue = (k as f64 * 0.618_033_988_75).fract();
+    let (s, v) = (
+        0.55 + 0.25 * ((k >> 3) % 2) as f64,
+        0.92 - 0.18 * ((k >> 4) % 2) as f64,
+    );
+    let i = (hue * 6.0).floor();
+    let f = hue * 6.0 - i;
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - f * s), v * (1.0 - (1.0 - f) * s));
+    let (r, g, b) = match i as i32 % 6 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    [(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, 255]
+}
+
+/// The image of one map of the composed scene. `final_img` and `shadow` come from the lighting (`light::illuminate`).
+pub fn paint(
+    lib: &Library,
+    items: &[Item],
+    m: &Composite,
+    map: MapKind,
+    final_img: &[[u8; 4]],
+    shadow: &[bool],
+) -> Vec<[u8; 4]> {
+    if map == MapKind::Final {
+        return final_img.to_vec();
+    }
+    let sprites: Vec<Option<&Sprite>> = items.iter().map(|it| lib.sprite(it)).collect();
+    let (mut kmin, mut kmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    if map == MapKind::Depth {
+        for &k in m.depth_key.iter().filter(|k| k.is_finite()) {
+            kmin = kmin.min(k);
+            kmax = kmax.max(k);
+        }
+    }
+    (0..m.color.len())
+        .map(|q| {
+            let a = m.color[q][3];
+            let it = m.item[q];
+            if a == 0 || it < 0 {
+                return [0; 4];
+            }
+            let Some(s) = sprites[it as usize] else {
+                return [0; 4];
+            };
+            let p = m.local[q] as usize;
+            match map {
+                MapKind::Final => final_img[q],
+                MapKind::Normal => {
+                    if !s.has_maps {
+                        return [128, 128, 128, 255];
+                    }
+                    let n = s.normal[p];
+                    let c = |v: f32| ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    [c(n[0]), c(n[1]), c(n[2]), 255]
+                }
+                MapKind::Depth => {
+                    let k = m.depth_key[q];
+                    if !k.is_finite() || kmax <= kmin {
+                        return [90, 90, 90, 255];
+                    }
+                    let g = (36.0 + (k - kmin) / (kmax - kmin) * 210.0).round() as u8;
+                    [g, g, g, 255]
+                }
+                MapKind::Parts => {
+                    let pt = s.part[p];
+                    if pt < 0 {
+                        return [60, 60, 66, 255];
+                    }
+                    categorical(fnv(&format!("{}#{pt}", s.id)))
+                }
+                MapKind::Materials => {
+                    let mi = s.material[p];
+                    match s.materials.get(mi.max(0) as usize).filter(|_| mi >= 0) {
+                        Some(name) => categorical(fnv(name)),
+                        None => [60, 60, 66, 255],
+                    }
+                }
+                MapKind::Objects => categorical(fnv(&format!("{}#{it}", s.id))),
+                MapKind::Shadow => {
+                    if shadow.get(q).copied().unwrap_or(m.in_shadow[q]) {
+                        [52, 56, 84, 255]
+                    } else {
+                        [226, 226, 230, 255]
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// Outline edges of an item in the composite: (x, y, horizontal) in global grid pixels.
+pub fn outline(m: &Composite, item: usize) -> Vec<(i32, i32, bool)> {
+    let it = item as i32;
+    let mut v = Vec::new();
+    let inside = |x: i32, y: i32| -> bool {
+        x >= 0
+            && y >= 0
+            && (x as usize) < m.w
+            && (y as usize) < m.h
+            && m.item[y as usize * m.w + x as usize] == it
+    };
+    for y in 0..m.h as i32 {
+        for x in 0..m.w as i32 {
+            if !inside(x, y) {
+                continue;
+            }
+            let (gx, gy) = (x + m.gx0, y + m.gy0);
+            if !inside(x, y - 1) {
+                v.push((gx, gy, true));
+            }
+            if !inside(x, y + 1) {
+                v.push((gx, gy + 1, true));
+            }
+            if !inside(x - 1, y) {
+                v.push((gx, gy, false));
+            }
+            if !inside(x + 1, y) {
+                v.push((gx + 1, gy, false));
+            }
+        }
+    }
+    v
+}
+
+/// Saves an RGBA image scaled up `scale_factor` times (without blurring).
+pub fn save_png(
+    path: &Path,
+    w: usize,
+    h: usize,
+    px: &[[u8; 4]],
+    scale_factor: usize,
+) -> Result<(), String> {
+    let (sw, sh) = (w * scale_factor, h * scale_factor);
+    let mut buf = vec![0u8; sw * sh * 4];
+    for y in 0..sh {
+        for x in 0..sw {
+            let c = px[(y / scale_factor) * w + x / scale_factor];
+            buf[(y * sw + x) * 4..(y * sw + x) * 4 + 4].copy_from_slice(&c);
+        }
+    }
+    image::save_buffer(path, &buf, sw as u32, sh as u32, image::ColorType::Rgba8)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
