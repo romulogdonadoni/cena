@@ -481,14 +481,35 @@ pub fn point_to_light(
 
 // ------------------------------------------------------------------ screen-space shadow
 
-/// Holds the shadow computed on screen (it does not change while the composite and the light direction stay the same).
+/// Holds the shadows computed on screen (they do not change while the composite and the light direction stay the same).
+///
+/// It keeps several entries: an animated scene cycles through a few composites (the candle's 12 flame frames), each
+/// with its own `serial`, so after one loop every frame finds its shadows here instead of recomputing them.
 #[derive(Default)]
 pub struct Cache {
-    shadow_key: Option<(u64, [u64; 3])>,
-    shadow: Vec<bool>,
-    /// Shadow of each point light (changes when the composite or any light moves).
-    point_key: Option<u64>,
-    point: Vec<Vec<bool>>,
+    /// Sun shadow per (composite, light direction).
+    shadow: Vec<((u64, [u64; 3]), Vec<bool>)>,
+    /// Shadow of each point light, per composite and light layout.
+    point: Vec<(u64, Vec<Vec<bool>>)>,
+}
+
+/// Entries kept per kind (a few animation loops' worth; the oldest goes first).
+const CACHE_ENTRIES: usize = 32;
+
+/// The cached value for `key` (moved to the newest end), or `None`. `valid` rejects an entry of the wrong size.
+fn cache_get<K: PartialEq, V: Clone>(list: &mut Vec<(K, V)>, key: &K, valid: impl Fn(&V) -> bool) -> Option<V> {
+    let i = list.iter().position(|(k, v)| k == key && valid(v))?;
+    let e = list.remove(i);
+    let v = e.1.clone();
+    list.push(e);
+    Some(v)
+}
+
+fn cache_put<K, V>(list: &mut Vec<(K, V)>, key: K, value: V) {
+    if list.len() >= CACHE_ENTRIES {
+        list.remove(0);
+    }
+    list.push((key, value));
 }
 
 /// Screen-space shadow. `occluder`: the pixel can cast shadow (glass and floor don't).
@@ -502,14 +523,13 @@ fn screen_shadow(m: &Composite, cam: &Camera, occluder: &[bool], lw: [f64; 3]) -
     let n_steps = ((2.5 / step) as usize).min(600);
     const BIAS: f64 = 0.03;
     const THICKNESS: f64 = 0.55;
-    let mut shd = vec![false; n];
-    for q in 0..n {
+    let shd: Vec<bool> = crate::par::map(n, |q| {
         if m.color[q][3] == 0 || m.item[q] < 0 {
-            continue;
+            return false;
         }
         let z = m.depth_key[q];
         if !z.is_finite() {
-            continue;
+            return false;
         }
         let (qx, qy) = ((q % w) as f64, (q / w) as f64);
         for k in 2..n_steps {
@@ -528,11 +548,11 @@ fn screen_shadow(m: &Composite, cam: &Camera, occluder: &[bool], lw: [f64; 3]) -
             }
             let zk = z + dz * s;
             if zs > zk + BIAS && zs - zk < THICKNESS {
-                shd[q] = true;
-                break;
+                return true;
             }
         }
-    }
+        false
+    });
     // cleanup as in the composite: stray shadow goes, 1 px holes close (within the same item)
     let mut out = shd.clone();
     for q in 0..n {
@@ -564,6 +584,7 @@ fn screen_shadow(m: &Composite, cam: &Camera, occluder: &[bool], lw: [f64; 3]) -
 
 // ------------------------------------------------------------------ illuminate
 
+#[derive(Clone)]
 pub struct LitImage {
     pub color: Vec<[u8; 4]>,
     /// Pixel in the cast shadow (for the "Sombra projetada" map).
@@ -677,7 +698,7 @@ fn point_color(
 }
 
 /// Signature of the per-object settings that change the shadow (so the shadow cache knows when to redo it).
-fn settings_signature(items: &[Item]) -> u64 {
+pub fn settings_signature(items: &[Item]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hs = std::collections::hash_map::DefaultHasher::new();
     for (i, it) in items.iter().enumerate() {
@@ -697,15 +718,14 @@ fn point_shadow(m: &Composite, cam: &Camera, occluder: &[bool], ls: &LightSource
     let s = ls.pos;
     let sz = dot(s, cam.cam_z);
     let sp = project(cam, s);
-    let mut shd = vec![false; n];
-    for q in 0..n {
+    let mut shd: Vec<bool> = crate::par::map(n, |q| {
         if m.color[q][3] == 0 || m.item[q] < 0 || m.item[q] == ls.item {
-            continue;
+            return false;
         }
-        let Some(p) = point(m, cam, q) else { continue };
+        let Some(p) = point(m, cam, q) else { return false };
         let v = [0, 1, 2].map(|i| s[i] - p[i]);
         if dot(v, v) >= ls.range * ls.range {
-            continue;
+            return false;
         }
         let z = m.depth_key[q];
         let pp = project(cam, p);
@@ -730,11 +750,11 @@ fn point_shadow(m: &Composite, cam: &Camera, occluder: &[bool], ls: &LightSource
             }
             let zk = z + (sz - z) * t;
             if zs > zk + BIAS && zs - zk < THICKNESS {
-                shd[q] = true;
-                break;
+                return true;
             }
         }
-    }
+        false
+    });
     // cleanup as in the sun shadow, twice: stray shadow goes, holes close (within the same item)
     for _ in 0..2 {
         let before = shd.clone();
@@ -935,6 +955,15 @@ pub fn illuminate(
     let casts_shadow = |q: usize| adj(m.item[q]).is_none_or(|a| a.casts_shadow);
     let receives = |q: usize| adj(m.item[q]).is_none_or(|a| a.receives_light);
     let material = material_of;
+    // CENA_PROFILE: time of each stage on stderr
+    let profile = std::env::var_os("CENA_PROFILE").is_some();
+    let mut stage_t = std::time::Instant::now();
+    let mut mark = |stage: &str| {
+        if profile {
+            eprintln!("PROFILE light {stage} {:.2} ms", stage_t.elapsed().as_secs_f64() * 1000.0);
+        }
+        stage_t = std::time::Instant::now();
+    };
 
     // cast shadow
     let shadow: Vec<bool> = if !il.shadows {
@@ -945,27 +974,28 @@ pub fn illuminate(
             .collect()
     } else {
         let key = (serial ^ settings_signature(items), lw.map(f64::to_bits));
-        if cache.shadow_key != Some(key) || cache.shadow.len() != n {
+        if let Some(hit) = cache_get(&mut cache.shadow, &key, |v| v.len() == n) {
+            hit
+        } else {
             // shadow casters: the objects (except glass) and the walls; not the floor
-            let occluder: Vec<bool> = (0..n)
-                .map(|q| {
-                    casts_shadow(q) && sprite_of(q).is_some_and(|(s, p)| {
-                        if material_of(s, p).is_some_and(|mt| mt.glass) {
-                            return false;
-                        }
-                        if s.kind == Kind::Backdrop {
-                            let nw = cam_to_world(cam, s.normal[p].map(|v| v as f64));
-                            return nw[2] < 0.7;
-                        }
-                        true
-                    })
+            let occluder: Vec<bool> = crate::par::map(n, |q| {
+                casts_shadow(q) && sprite_of(q).is_some_and(|(s, p)| {
+                    if material_of(s, p).is_some_and(|mt| mt.glass) {
+                        return false;
+                    }
+                    if s.kind == Kind::Backdrop {
+                        let nw = cam_to_world(cam, s.normal[p].map(|v| v as f64));
+                        return nw[2] < 0.7;
+                    }
+                    true
                 })
-                .collect();
-            cache.shadow = screen_shadow(m, cam, &occluder, lw);
-            cache.shadow_key = Some(key);
+            });
+            let fresh = screen_shadow(m, cam, &occluder, lw);
+            cache_put(&mut cache.shadow, key, fresh.clone());
+            fresh
         }
-        cache.shadow.clone()
     };
+    mark("sun shadow");
 
     // lights: point lights and those of lit objects
     let mut sources: Vec<LightSource> = il
@@ -1091,31 +1121,33 @@ pub fn illuminate(
         }
     }
 
+    mark("sources");
     let sun = temperature(il.sun_color).map(|v| v * il.sun);
     let amb = temperature(il.ambient_color).map(|v| v * il.ambient);
-    let mut out = m.color.clone();
-    // per pixel: the tone the color came from (so the point light can retone from it) and whether it is a ramp pixel
-    let mut from_tone = vec![NO_TONE; n];
-    let mut ramp_ok = vec![false; n];
-    for q in 0..n {
+    // per pixel: the color, the tone the color came from (so the point light can retone from it) and whether it is a
+    // ramp pixel
+    let toned: Vec<([u8; 4], u8, bool)> = crate::par::map(n, |q| {
         let c = m.color[q];
+        let unchanged = (c, NO_TONE, false);
         if c[3] == 0 || !receives(q) {
-            continue;
+            return unchanged;
         }
-        let Some((s, p)) = sprite_of(q) else { continue };
+        let Some((s, p)) = sprite_of(q) else { return unchanged };
         let mt = material(s, p);
         if mt.is_some_and(|mt| mt.emissive) {
             if mt.is_some_and(|mt| mt.window) && sun != [1.0; 3] {
                 // window glass: the daylight outside (at night it darkens along with the main light)
                 let f = sun.map(|v| v.min(1.25));
                 let k = |i: usize| (l2s(s2l(c[i] as f32 / 255.0) * f[i]) * 255.0).round() as u8;
-                out[q] = [k(0), k(1), k(2), c[3]];
+                return ([k(0), k(1), k(2), c[3]], NO_TONE, false);
             }
-            continue;
+            return unchanged;
         }
         let nc = s.normal[p];
         let tone = s.tone[p];
         let mut rgb = [c[0], c[1], c[2]];
+        let mut from_tone = NO_TONE;
+        let mut ramp_ok = false;
         let tone_class;
         match mt {
             Some(mt) if tone != NO_TONE && tone != 5 && nc != [0.0; 3] && mt.ramp.len() >= 9 => {
@@ -1124,8 +1156,8 @@ pub fn illuminate(
                 // the current tone (with the shadow the composite applied) and the lit tone underneath it
                 let in_shadow_before = tone == 8 || (m.in_shadow[q] && tone <= 2);
                 let from = if in_shadow_before { 8 } else { tone };
-                from_tone[q] = from;
-                ramp_ok[q] = !mt.metal;
+                from_tone = from;
+                ramp_ok = !mt.metal;
                 let base = if tone == 8 { f0.clamp(1, 2) } else { tone as i32 };
                 let lit = if mt.metal || is_default {
                     base
@@ -1157,64 +1189,78 @@ pub fn illuminate(
         if f != [1.0; 3] {
             rgb = [0, 1, 2].map(|i| (l2s(s2l(rgb[i] as f32 / 255.0) * f[i]) * 255.0).round() as u8);
         }
-        out[q] = [rgb[0], rgb[1], rgb[2], c[3]];
-    }
+        ([rgb[0], rgb[1], rgb[2], c[3]], from_tone, ramp_ok)
+    });
+    let mut out: Vec<[u8; 4]> = toned.iter().map(|t| t.0).collect();
+    let from_tone: Vec<u8> = toned.iter().map(|t| t.1).collect();
+    let ramp_ok: Vec<bool> = toned.iter().map(|t| t.2).collect();
+    drop(toned);
+    mark("sun tone");
 
     // point light (lights placed by hand and lit objects) as pixel art
     if !sources.is_empty() {
         // shadow of each point light: cast by the objects (except glass and lit parts) and the walls
         let point_shadows: Vec<Vec<bool>> = if il.shadows {
+            // A light placed by hand is keyed by its position. The light of a lit object follows the object, so it is
+            // keyed by the object alone: its position only changes with the scene (`serial`) or with the animation
+            // frame (the flame flickers ~1 cm), and a flickering flame must not redo every shadow on every frame.
             let key = {
                 use std::hash::{Hash, Hasher};
                 let mut hs = std::collections::hash_map::DefaultHasher::new();
                 serial.hash(&mut hs);
                 settings_signature(items).hash(&mut hs);
                 for ls in &sources {
-                    ls.pos.map(f64::to_bits).hash(&mut hs);
+                    if ls.item < 0 {
+                        ls.pos.map(f64::to_bits).hash(&mut hs);
+                    }
                     ls.range.to_bits().hash(&mut hs);
                     ls.item.hash(&mut hs);
                 }
                 hs.finish()
             };
-            if cache.point_key != Some(key) || cache.point.len() != sources.len() {
-                let occluder: Vec<bool> = (0..n)
-                    .map(|q| {
-                        casts_shadow(q) && sprite_of(q).is_some_and(|(s, p)| {
-                            if material_of(s, p).is_some_and(|mt| mt.glass || mt.emissive) {
-                                return false;
-                            }
-                            if s.kind == Kind::Backdrop {
-                                let nw = cam_to_world(cam, s.normal[p].map(|v| v as f64));
-                                return nw[2] < 0.7;
-                            }
-                            true
-                        })
+            let count = sources.len();
+            if let Some(hit) = cache_get(&mut cache.point, &key, |v| v.len() == count && v.iter().all(|m| m.len() == n)) {
+                hit
+            } else {
+                let occluder: Vec<bool> = crate::par::map(n, |q| {
+                    casts_shadow(q) && sprite_of(q).is_some_and(|(s, p)| {
+                        if material_of(s, p).is_some_and(|mt| mt.glass || mt.emissive) {
+                            return false;
+                        }
+                        if s.kind == Kind::Backdrop {
+                            let nw = cam_to_world(cam, s.normal[p].map(|v| v as f64));
+                            return nw[2] < 0.7;
+                        }
+                        true
                     })
-                    .collect();
-                cache.point = sources
+                });
+                let fresh: Vec<Vec<bool>> = sources
                     .iter()
                     .map(|ls| point_shadow(m, cam, &occluder, ls))
                     .collect();
-                cache.point_key = Some(key);
+                cache_put(&mut cache.point, key, fresh.clone());
+                fresh
             }
-            cache.point.clone()
         } else {
             Vec::new()
         };
+        mark("point shadows");
         // tier (0 to 3), dominant light and tone by the light, per pixel
-        let mut tier = vec![0u8; n];
-        let mut dominant = vec![0u16; n];
-        let mut tone_p = vec![NO_TONE; n];
-        let mut region = vec![u64::MAX; n];
-        for q in 0..n {
+        let debug_px = std::env::var("CENA_DEBUG_PX").ok().and_then(|v| {
+            let p: Vec<usize> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+            (p.len() == 2).then(|| p[1] * m.w + p[0])
+        });
+        // (tier, dominant light, tone by the light, region)
+        let none = (0u8, 0u16, NO_TONE, u64::MAX);
+        let tiered: Vec<(u8, u16, u8, u64)> = crate::par::map(n, |q| {
             if out[q][3] == 0 || !receives(q) {
-                continue;
+                return none;
             }
-            let Some((s, p)) = sprite_of(q) else { continue };
+            let Some((s, p)) = sprite_of(q) else { return none };
             if material(s, p).is_some_and(|mt| mt.emissive) {
-                continue;
+                return none;
             }
-            let Some(pt) = point(m, cam, q) else { continue };
+            let Some(pt) = point(m, cam, q) else { return none };
             let nc = s.normal[p];
             let nw = (nc != [0.0; 3]).then(|| norm(cam_to_world(cam, nc.map(|v| v as f64))));
             // rings by distance (the way an artist paints the pool): 3 fixed radii that grow with the light's strength;
@@ -1248,11 +1294,7 @@ pub fn illuminate(
                     best = (k, r, i, cosf);
                 }
             }
-            if let Some(px) = std::env::var("CENA_DEBUG_PX").ok().and_then(|v| {
-                let p: Vec<usize> = v.split(',').filter_map(|x| x.parse().ok()).collect();
-                (p.len() == 2).then(|| p[1] * m.w + p[0])
-            }) && px == q
-            {
+            if debug_px == Some(q) {
                 for (i, ls) in sources.iter().enumerate() {
                     let v = [0, 1, 2].map(|k| ls.pos[k] - pt[k]);
                     let d = dot(v, v).sqrt();
@@ -1269,25 +1311,29 @@ pub fn illuminate(
             }
             let k = best.0;
             if k == 0 {
-                continue;
+                return none;
             }
-            let best = (0.0, best.2, best.3);
-            tier[q] = k;
-            dominant[q] = best.1 as u16;
-            tone_p[q] = if nw.is_some() { band(best.2) as u8 } else { NO_TONE };
+            let tp = if nw.is_some() { band(best.3) as u8 } else { NO_TONE };
             // region: same item, same part and same tone by the light (the tier is cleaned up within it)
-            region[q] = ((m.item[q] as u32 as u64) << 32)
+            let reg = ((m.item[q] as u32 as u64) << 32)
                 | ((s.part[p] as u32 as u64 & 0xff_ffff) << 8)
-                | tone_p[q] as u64;
-        }
+                | tp as u64;
+            (k, best.2 as u16, tp, reg)
+        });
+        let mut tier: Vec<u8> = tiered.iter().map(|t| t.0).collect();
+        let dominant: Vec<u16> = tiered.iter().map(|t| t.1).collect();
+        let tone_p: Vec<u8> = tiered.iter().map(|t| t.2).collect();
+        let lit_region: Vec<u64> = tiered.iter().map(|t| t.3).collect();
+        drop(tiered);
+        mark("point tiers");
         // pixels without point light next to lit pixels also join the region (so the cleanup sees the edge)
-        for q in 0..n {
-            if region[q] != u64::MAX || out[q][3] == 0 {
-                continue;
+        let region: Vec<u64> = crate::par::map(n, |q| {
+            if lit_region[q] != u64::MAX || out[q][3] == 0 {
+                return lit_region[q];
             }
-            let Some((s, p)) = sprite_of(q) else { continue };
+            let Some((s, p)) = sprite_of(q) else { return u64::MAX };
             if material(s, p).is_some_and(|mt| mt.emissive) {
-                continue;
+                return u64::MAX;
             }
             let nc = s.normal[p];
             if let (Some(pt), true) = (point(m, cam, q), nc != [0.0; 3]) {
@@ -1303,12 +1349,16 @@ pub fn illuminate(
                     .unwrap();
                 let v = norm([0, 1, 2].map(|k| ls.pos[k] - pt[k]));
                 let t = band(dot(nw, v)) as u64;
-                region[q] = ((m.item[q] as u32 as u64) << 32)
+                return ((m.item[q] as u32 as u64) << 32)
                     | ((s.part[p] as u32 as u64 & 0xff_ffff) << 8)
                     | t;
             }
-        }
+            u64::MAX
+        });
+        drop(lit_region);
+        mark("regions");
         clean_tiers(m.w, m.h, &region, &mut tier);
+        mark("clean tiers");
         if let Some(dump_path) = std::env::var_os("CENA_DEBUG_RING") {
             // debug: tier in gray (0 dark, 3 light); in the shadow of some point light, in red
             let color: Vec<[u8; 4]> = (0..n)
@@ -1326,12 +1376,12 @@ pub fn illuminate(
             let _ = crate::scene::save_png(std::path::Path::new(&dump_path), m.w, m.h, &color, 1);
         }
         let hue_tints: Vec<_> = sources.iter().map(|ls| light_hue(ls.srgb)).collect();
-        for q in 0..n {
+        let lit: Vec<Option<[u8; 4]>> = crate::par::map(n, |q| {
             let k = tier[q] as usize;
             if k == 0 {
-                continue;
+                return None;
             }
-            let Some((s, p)) = sprite_of(q) else { continue };
+            let (s, p) = sprite_of(q)?;
             let c = m.color[q];
             let mt = material(s, p);
             let tone = s.tone[p];
@@ -1350,17 +1400,21 @@ pub fn illuminate(
             let is_line = tone == 5;
             // the color already there (sun or night) moves toward the lit tone; if the sun is already stronger, it stays
             let current = [out[q][0], out[q][1], out[q][2]];
-            if let Some(fresh) = point_color(
+            let fresh = point_color(
                 current,
                 rgb,
                 if is_line { k.min(2) } else { k },
                 dark || is_line,
                 hue_tints[dominant[q] as usize],
-            ) && luma(fresh) > luma(current)
-            {
-                out[q] = [fresh[0], fresh[1], fresh[2], c[3]];
+            )?;
+            (luma(fresh) > luma(current)).then_some([fresh[0], fresh[1], fresh[2], c[3]])
+        });
+        for (q, v) in lit.into_iter().enumerate() {
+            if let Some(v) = v {
+                out[q] = v;
             }
         }
+        mark("point color");
     }
     if std::env::var_os("CENA_DEBUG_LIGHT").is_some() {
         for f in &sources {

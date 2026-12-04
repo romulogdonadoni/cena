@@ -65,7 +65,13 @@ cena light <pack dir> <out.png> [preset] [--sun-angle DEG --sun-height DEG] [--l
            [--point x,y,z] [--with Pack:sprite:x,y,z] [--anim FRAMES] [--bench RUNS]
 ```
 
-Presets: `standard`, `morning`, `noon`, `late-afternoon`, `night`.
+Presets: `standard`, `morning`, `noon`, `late-afternoon`, `night`. With `--anim` and `--bench`,
+`light` also times a full animation loop the way the app plays it.
+
+Performance: the per-pixel work runs on every CPU core (`CENA_THREADS=1` forces one thread,
+`CENA_PROFILE=1` prints the time of each compositing and lighting stage). While an animation
+plays, each frame's composition, shadows and lit image are kept, so after one loop the frames
+come from memory until the scene or the lighting changes.
 
 ## Build
 

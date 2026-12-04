@@ -7,6 +7,7 @@ mod docking;
 mod gizmo;
 mod light;
 mod pack;
+mod par;
 mod scene;
 mod update;
 
@@ -162,6 +163,51 @@ fn light_cli(args: &[String]) -> Result<(), String> {
             scene::save_png(Path::new(&format!("{base}_{q:02}.png")), mq.w, mq.h, &r.color, 1)?;
         }
         println!("ANIMATED {base}_NN.png {frames} frames");
+        if bench > 0 {
+            // Like the app while the animation plays: each frame is one composition (its serial), the light caches are
+            // shared, and the app keeps every frame it has already seen.
+            let mut cache = light::Cache::default();
+            let frame_items: Vec<Vec<scene::Item>> = (0..frames)
+                .map(|q| scene::effective_items(&lib, &items, q as f64 / 10.0).0)
+                .collect();
+            // first loop: nothing computed yet
+            let (mut composed, mut lit) = (0.0, 0.0);
+            let mut comps = Vec::new();
+            for (q, eff) in frame_items.iter().enumerate() {
+                let c0 = std::time::Instant::now();
+                let (mq, _) = scene::compose(&lib, eff, composite::Options { object_shadows: true });
+                let c1 = std::time::Instant::now();
+                let r = light::illuminate(&lib, eff, &mq, &il, 1000 + q as u64, &mut cache);
+                composed += (c1 - c0).as_secs_f64() * 1000.0;
+                lit += c1.elapsed().as_secs_f64() * 1000.0;
+                // same pixels as a fresh computation of this frame
+                let mut fresh_cache = light::Cache::default();
+                let fresh = light::illuminate(&lib, eff, &mq, &il, 1, &mut fresh_cache);
+                let diff = fresh.color.iter().zip(&r.color).filter(|(a, b)| a != b).count();
+                if diff > 0 {
+                    println!("BENCH_ANIM frame {q}: {diff} px differ from a fresh computation");
+                }
+                comps.push(mq);
+            }
+            let f = frames as f64;
+            println!(
+                "BENCH_ANIM first loop per frame · compose {:.1} ms · light {:.1} ms · total {:.1} ms",
+                composed / f,
+                lit / f,
+                (composed + lit) / f
+            );
+            // a lighting control being dragged while it plays: compositions and shadows come from the caches
+            let t = std::time::Instant::now();
+            let mut il2 = il.clone();
+            for k in 0..runs_for(bench, frames) {
+                let q = k % frames;
+                il2.emissive_gain = il.emissive_gain * (1.0 + 0.01 * (k % 7) as f32);
+                let mq = comps[q].clone();
+                let _ = light::illuminate(&lib, &frame_items[q], &mq, &il2, 1000 + q as u64, &mut cache);
+            }
+            let dragging = t.elapsed().as_secs_f64() * 1000.0 / runs_for(bench, frames) as f64;
+            println!("BENCH_ANIM changing the light while it plays · {dragging:.1} ms per frame");
+        }
         return Ok(());
     }
     let mut cache = light::Cache::default();
@@ -212,6 +258,11 @@ fn window_icon() -> egui::IconData {
         height: img.height(),
         rgba: img.into_raw(),
     }
+}
+
+/// Benchmark runs: at least one full animation loop.
+fn runs_for(bench: usize, frames: usize) -> usize {
+    bench.max(frames)
 }
 
 fn main() -> eframe::Result {

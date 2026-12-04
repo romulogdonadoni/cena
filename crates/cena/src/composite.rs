@@ -38,6 +38,7 @@ pub struct Options {
     pub object_shadows: bool,
 }
 
+#[derive(Clone)]
 pub struct Composite {
     pub gx0: i32,
     pub gy0: i32,
@@ -214,6 +215,15 @@ fn object<'a>(c: &Placed<'a>) -> Sheet<'a> {
 
 pub fn compose(cam: &Camera, pair: &ComposeParams, items: &[Placed], cfg_opts: Options) -> Composite {
     let t0 = std::time::Instant::now();
+    // CENA_PROFILE: time of each stage on stderr
+    let profile = std::env::var_os("CENA_PROFILE").is_some();
+    let mut stage_t = std::time::Instant::now();
+    let mut mark = |stage: &str| {
+        if profile {
+            eprintln!("PROFILE compose {stage} {:.2} ms", stage_t.elapsed().as_secs_f64() * 1000.0);
+        }
+        stage_t = std::time::Instant::now();
+    };
     let backdrops: Vec<&Placed> = items
         .iter()
         .filter(|c| c.sprite.kind == Kind::Backdrop)
@@ -231,6 +241,7 @@ pub fn compose(cam: &Camera, pair: &ComposeParams, items: &[Placed], cfg_opts: O
     if sheets.is_empty() {
         return Composite::empty();
     }
+    mark("sheets");
     let gx0 = sheets.iter().map(|f| f.gx).min().unwrap();
     let gy0 = sheets.iter().map(|f| f.gy).min().unwrap();
     let w = (sheets.iter().map(|f| f.gx + f.w as i32).max().unwrap() - gx0) as usize;
@@ -255,6 +266,7 @@ pub fn compose(cam: &Camera, pair: &ComposeParams, items: &[Placed], cfg_opts: O
             }
         }
     }
+    mark("core");
     // 3. outline only where the outlined part stayed visible
     let valid_masks: Vec<Vec<bool>> = sheets
         .iter()
@@ -319,6 +331,7 @@ pub fn compose(cam: &Camera, pair: &ComposeParams, items: &[Placed], cfg_opts: O
             }
         }
     }
+    mark("outline");
     // 4. object-on-object shadow
     let ok: Vec<bool> = (0..n)
         .map(|q| own[q] >= 0 && inner[q] && zb[q].is_finite())
@@ -326,26 +339,25 @@ pub fn compose(cam: &Camera, pair: &ComposeParams, items: &[Placed], cfg_opts: O
     let mut shd = vec![false; n];
     if cfg_opts.object_shadows {
         let (xa, ya, zc, ppm) = (cam.xa, cam.ya, cam.cam_z, cam.ppm);
-        let pw: Vec<[f64; 3]> = (0..n)
-            .map(|q| {
-                let (gx, gy) = ((gx0 + (q % w) as i32) as f64, (gy0 + (q / w) as i32) as f64);
-                let (xx, yy) = ((gx + 0.5) / ppm, -(gy + 0.5) / ppm);
-                let z = if ok[q] { zb[q] } else { 0.0 };
-                [0, 1, 2].map(|i| xx * xa[i] + yy * ya[i] + z * zc[i])
-            })
-            .collect();
         let slack = pair.shadow_slack;
-        for (k, f) in sheets.iter().enumerate() {
-            for (m, d) in &f.maps {
-                let mover = *d != [0.0; 3];
-                for q in 0..n {
-                    if !ok[q] || own[q] == k as i32 {
-                        continue;
-                    }
-                    let mut p = pw[q];
-                    if mover {
-                        p = [p[0] - d[0], p[1] - d[1], p[2] - d[2]];
-                    }
+        // a pixel is in shadow when any other sheet's shadow map covers it (an OR, so the order does not matter)
+        crate::par::fill(&mut shd, |q| {
+            if !ok[q] {
+                return false;
+            }
+            let (gx, gy) = ((gx0 + (q % w) as i32) as f64, (gy0 + (q / w) as i32) as f64);
+            let (xx, yy) = ((gx + 0.5) / ppm, -(gy + 0.5) / ppm);
+            let pw = [0, 1, 2].map(|i| xx * xa[i] + yy * ya[i] + zb[q] * zc[i]);
+            for (k, f) in sheets.iter().enumerate() {
+                if own[q] == k as i32 {
+                    continue;
+                }
+                for (m, d) in &f.maps {
+                    let p = if *d != [0.0; 3] {
+                        [pw[0] - d[0], pw[1] - d[1], pw[2] - d[2]]
+                    } else {
+                        pw
+                    };
                     let dot = |a: [f64; 3]| p[0] * a[0] + p[1] * a[1] + p[2] * a[2];
                     let iu = ((dot(m.u) - m.u0) / m.tx).floor();
                     let iv = ((dot(m.v) - m.v0) / m.tx).floor();
@@ -354,11 +366,12 @@ pub fn compose(cam: &Camera, pair: &ComposeParams, items: &[Placed], cfg_opts: O
                     }
                     let occ = m.m[iv as usize * m.w + iu as usize] as f64;
                     if occ < dot(m.t) - slack {
-                        shd[q] = true;
+                        return true;
                     }
                 }
             }
-        }
+            false
+        });
         // cleanup within the same owner: stray shadow goes, 1 px holes close
         let mut cs = vec![0u8; n];
         let mut cp = vec![0u8; n];
@@ -385,6 +398,7 @@ pub fn compose(cam: &Camera, pair: &ComposeParams, items: &[Placed], cfg_opts: O
             }
         }
     }
+    mark("object shadow");
     let mut out: Vec<[u8; 4]> = (0..n)
         .map(|q| if shd[q] && ok[q] { csh[q] } else { col[q] })
         .collect();
@@ -412,6 +426,7 @@ pub fn compose(cam: &Camera, pair: &ComposeParams, items: &[Placed], cfg_opts: O
             out[q][i] = (out[q][i] as f64 * (1.0 - kg) + px[i] as f64 * kg).round_ties_even() as u8;
         }
     }
+    mark("glass");
     let in_shadow = (0..n).map(|q| shd[q] && ok[q]).collect();
     Composite {
         gx0,

@@ -25,6 +25,8 @@ const HEADER_H: f32 = 52.0;
 const STATUS_H: f32 = 30.0;
 const CELL: f32 = 60.0;
 const ZOOM_MAX: i32 = 16;
+/// Animation frames whose composition and lit image are kept (the candle loops over 12).
+const MEMO_FRAMES: usize = 32;
 pub const DEFAULT_SIZE: [f32; 2] = [1440.0, 900.0];
 pub const MIN_SIZE: [f32; 2] = [1040.0, 640.0];
 
@@ -137,9 +139,19 @@ pub struct CenaApp {
     light_cache: light::Cache,
     #[serde(skip)]
     light_dirty: bool,
-    /// Counts the compositions (the screen-space shadow is valid for a single composition).
+    /// Identifies the current composition: the edit count plus the frame of each animated item. The light caches are
+    /// keyed by it, so an animation that loops finds its earlier frames already computed.
     #[serde(skip)]
     serial: u64,
+    /// Counts the edits that change the composition (anything but an animation frame).
+    #[serde(skip)]
+    layout_version: u64,
+    /// Compositions of the frames already seen since the last edit (newest at the end).
+    #[serde(skip)]
+    composite_memo: Vec<(u64, Composite, Vec<usize>)>,
+    /// Lit images already computed: (composition, lighting signature) -> image.
+    #[serde(skip)]
+    lit_memo: Vec<((u64, u64), LitImage)>,
     /// Clicking on the canvas places a point light.
     #[serde(skip)]
     placing_light: bool,
@@ -221,6 +233,9 @@ impl Default for CenaApp {
             light_cache: light::Cache::default(),
             light_dirty: true,
             serial: 0,
+            layout_version: 0,
+            composite_memo: Vec::new(),
+            lit_memo: Vec::new(),
             placing_light: false,
             selected_light: None,
             light_drag: None,
@@ -934,6 +949,12 @@ impl CenaApp {
             0.0
         };
         let (eff, signature, animated) = scene::effective_items(&self.lib, &self.items, t);
+        // an edit (not just the next animation frame) invalidates every frame computed so far
+        if self.dirty || eff.len() != self.effective_items.len() {
+            self.layout_version += 1;
+            self.composite_memo.clear();
+            self.lit_memo.clear();
+        }
         if self.dirty || signature != self.anim_signature || eff.len() != self.effective_items.len() {
             self.dirty = true;
             self.effective_items = eff;
@@ -941,32 +962,82 @@ impl CenaApp {
         }
         self.animated = animated;
         if self.dirty {
-            let (m, f) = scene::compose(
-                &self.lib,
-                &self.effective_items,
-                Options {
-                    object_shadows: self.object_shadows,
-                },
-            );
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut hs = std::collections::hash_map::DefaultHasher::new();
+                self.layout_version.hash(&mut hs);
+                self.anim_signature.hash(&mut hs);
+                hs.finish()
+            };
+            let hit = self.composite_memo.iter().position(|e| e.0 == key);
+            let (m, f) = match hit {
+                Some(i) => {
+                    let e = self.composite_memo.remove(i);
+                    let r = (e.1.clone(), e.2.clone());
+                    self.composite_memo.push(e);
+                    r
+                }
+                None => {
+                    let (m, f) = scene::compose(
+                        &self.lib,
+                        &self.effective_items,
+                        Options {
+                            object_shadows: self.object_shadows,
+                        },
+                    );
+                    if self.composite_memo.len() >= MEMO_FRAMES {
+                        self.composite_memo.remove(0);
+                    }
+                    self.composite_memo.push((key, m.clone(), f.clone()));
+                    (m, f)
+                }
+            };
             self.composite = m;
             self.missing_list = f
                 .into_iter()
                 .filter(|&i| !self.items.get(i).is_some_and(|it| it.hidden))
                 .collect();
             self.dirty = false;
-            self.serial += 1;
+            self.serial = key;
             self.light_dirty = true;
             self.outline_of = None;
         }
         if self.light_dirty {
-            self.lit_image = Some(light::illuminate(
-                &self.lib,
-                &self.effective_items,
-                &self.composite,
-                &self.light,
-                self.serial,
-                &mut self.light_cache,
-            ));
+            // the lighting and every object's own light settings (the inspector) decide the lit image
+            let light_key = {
+                use std::hash::{Hash, Hasher};
+                let mut hs = std::collections::hash_map::DefaultHasher::new();
+                serde_json::to_string(&self.light).unwrap_or_default().hash(&mut hs);
+                for it in &self.effective_items {
+                    serde_json::to_string(&it.settings).unwrap_or_default().hash(&mut hs);
+                }
+                hs.finish()
+            };
+            let key = (self.serial, light_key);
+            let image = match self.lit_memo.iter().position(|e| e.0 == key) {
+                Some(i) => {
+                    let e = self.lit_memo.remove(i);
+                    let img = e.1.clone();
+                    self.lit_memo.push(e);
+                    img
+                }
+                None => {
+                    let img = light::illuminate(
+                        &self.lib,
+                        &self.effective_items,
+                        &self.composite,
+                        &self.light,
+                        self.serial,
+                        &mut self.light_cache,
+                    );
+                    if self.lit_memo.len() >= MEMO_FRAMES {
+                        self.lit_memo.remove(0);
+                    }
+                    self.lit_memo.push((key, img.clone()));
+                    img
+                }
+            };
+            self.lit_image = Some(image);
             self.light_dirty = false;
             self.image_dirty = true;
         }
