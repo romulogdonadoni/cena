@@ -11,14 +11,15 @@ use crate::pack::{self, Camera, Pack, Sprite};
 /// A scene item: a sprite from a pack, at a grid position (x, y and height steps).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Item {
+    #[serde(alias = "pacote")]
     pub pack: String,
     pub sprite: String,
     pub pos: [i32; 3],
     /// Hidden in the hierarchy: stays in the scene (and in the file) but is not composed.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "oculto")]
     pub hidden: bool,
     /// This object's settings in the inspector (own light, shadow, animation). Defaults are not written to the file.
-    #[serde(default, skip_serializing_if = "ItemSettings::is_default")]
+    #[serde(default, skip_serializing_if = "ItemSettings::is_default", alias = "ajustes")]
     pub settings: ItemSettings,
 }
 
@@ -39,20 +40,28 @@ impl Item {
 #[serde(default)]
 pub struct ItemSettings {
     /// Lit object (candle, lamp, screen): lights its surroundings.
+    #[serde(alias = "luz_ligada")]
     pub light_on: bool,
     /// Multiplies the strength of the lit object's light (the global one is in the Light tab).
+    #[serde(alias = "luz_forca")]
     pub light_strength: f32,
     /// Multiplies the range of the lit object's light.
+    #[serde(alias = "luz_alcance")]
     pub light_range: f32,
     /// Light color; `None` = the object's own (the flame's, the neon's).
+    #[serde(alias = "luz_cor")]
     pub light_color: Option<LightColor>,
     /// Casts shadow on the others (object-on-object shadow, from the sun and from point lights).
+    #[serde(alias = "faz_sombra")]
     pub casts_shadow: bool,
     /// Receives the scene light; when off, it stays as it came out of the finishing pass.
+    #[serde(alias = "recebe_luz")]
     pub receives_light: bool,
     /// Animation speed (1 = the pack's; 0 = stopped on the phase-offset frame).
+    #[serde(alias = "anim_vel")]
     pub anim_speed: f32,
     /// Animation phase offset in seconds (two identical candles don't flicker in sync).
+    #[serde(alias = "anim_fase")]
     pub anim_phase: f32,
 }
 
@@ -105,13 +114,19 @@ pub fn effective_items(lib: &Library, items: &[Item], t: f64) -> (Vec<Item>, Vec
 }
 
 /// The `.cena.json` file.
+///
+/// The `alias` keys in this file and in `light.rs` are the scene keys written before the English
+/// rename (0.0.x builds): they are only read, so older scenes still open.
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct SceneFile {
+    #[serde(alias = "formato")]
     pub format_version: u32,
+    #[serde(alias = "nome")]
     pub name: String,
+    #[serde(alias = "itens")]
     pub items: Vec<Item>,
     /// Scene lighting (older files don't have it: the finishing-pass lighting is used).
-    #[serde(default)]
+    #[serde(default, alias = "iluminacao")]
     pub lighting: Option<Lighting>,
 }
 
@@ -533,4 +548,74 @@ pub fn save_png(
     }
     image::save_buffer(path, &buf, sw as u32, sh as u32, image::ColorType::Rgba8)
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::light::{LightColor, Preset};
+
+    /// A scene saved by the 0.0.x builds, with the keys from before the English rename.
+    const LEGACY_SCENE: &str = r#"{
+      "formato": 1,
+      "nome": "Banheiro",
+      "itens": [
+        {"pacote": "Banheiro", "sprite": "R_Vaso", "pos": [10, 4, 0]},
+        {"pacote": "Vela", "sprite": "R_Vela", "pos": [32, 31, 0], "oculto": true,
+         "ajustes": {"luz_ligada": true, "luz_forca": 2.0, "luz_alcance": 1.6, "luz_cor": "Fria",
+                     "faz_sombra": false, "recebe_luz": true, "anim_vel": 0.5, "anim_fase": 0.3}}
+      ],
+      "iluminacao": {"preset": "Personalizada", "direcao": [189.0, 60.0], "sol": 0.36, "sol_cor": -0.75,
+                     "ambiente": 0.3, "ambiente_cor": -0.85, "sombras": false, "acesos": 1.0,
+                     "acesos_alcance": 1.0,
+                     "luzes": [{"pos": [0.95, 0.75, 1.05], "cor": "Rosa", "intensidade": 1.2, "alcance": 1.6}]}
+    }"#;
+
+    #[test]
+    fn opens_scenes_saved_before_the_english_rename() {
+        let s: SceneFile = serde_json::from_str(LEGACY_SCENE).expect("legacy scene parses");
+        assert_eq!(s.format_version, 1);
+        assert_eq!(s.name, "Banheiro");
+        assert_eq!(s.items.len(), 2);
+        assert_eq!(s.items[0].pack, "Banheiro");
+        assert_eq!(s.items[0].pos, [10, 4, 0]);
+        let candle = &s.items[1];
+        assert!(candle.hidden);
+        assert_eq!(candle.settings.light_strength, 2.0);
+        assert_eq!(candle.settings.light_color, Some(LightColor::Cool));
+        assert!(!candle.settings.casts_shadow);
+        assert_eq!(candle.settings.anim_speed, 0.5);
+        assert_eq!(candle.settings.anim_phase, 0.3);
+        let l = s.lighting.expect("lighting");
+        assert_eq!(l.preset, Preset::Custom);
+        assert_eq!(l.direction, Some([189.0, 60.0]));
+        assert_eq!(l.sun, 0.36);
+        assert_eq!(l.ambient_color, -0.85);
+        assert!(!l.shadows);
+        assert_eq!(l.emissive_range, 1.0);
+        assert_eq!(l.lights.len(), 1);
+        assert_eq!(l.lights[0].color, LightColor::Pink);
+        assert_eq!(l.lights[0].range, 1.6);
+    }
+
+    #[test]
+    fn saves_with_english_keys_only() {
+        let s: SceneFile = serde_json::from_str(LEGACY_SCENE).expect("legacy scene parses");
+        let out = serde_json::to_string(&s).expect("serializes");
+        for legacy in ["formato", "itens", "pacote", "iluminacao", "ajustes", "luzes", "Personalizada"] {
+            assert!(!out.contains(legacy), "{legacy} written back: {out}");
+        }
+        let again: SceneFile = serde_json::from_str(&out).expect("round trip");
+        assert_eq!(again.items, s.items);
+        assert_eq!(again.lighting, s.lighting);
+    }
+
+    /// Opens a real scene file when `CENA_TEST_SCENE` points to one (skipped otherwise).
+    #[test]
+    fn opens_the_scene_in_cena_test_scene() {
+        let Some(path) = std::env::var_os("CENA_TEST_SCENE") else { return };
+        let s = open_file(Path::new(&path)).expect("scene opens");
+        assert!(!s.items.is_empty());
+        eprintln!("{}: {} items, lighting {:?}", s.name, s.items.len(), s.lighting.map(|l| l.preset));
+    }
 }

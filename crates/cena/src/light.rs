@@ -28,11 +28,17 @@ use crate::pack::{Camera, Material, NO_TONE, Sprite, Kind};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Preset {
     #[default]
+    #[serde(alias = "Padrao")]
     Standard,
+    #[serde(alias = "Manha")]
     Morning,
+    #[serde(alias = "MeioDia")]
     Noon,
+    #[serde(alias = "FimDeTarde")]
     LateAfternoon,
+    #[serde(alias = "Noite")]
     Night,
+    #[serde(alias = "Personalizada")]
     Custom,
 }
 
@@ -77,12 +83,17 @@ impl Preset {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LightColor {
     #[default]
+    #[serde(alias = "Lampada")]
     Lamp,
+    #[serde(alias = "Branca")]
     White,
+    #[serde(alias = "Fria")]
     Cool,
+    #[serde(alias = "Vela")]
     Candle,
     #[serde(alias = "Rosa")]
     Pink,
+    #[serde(alias = "Ciano")]
     Cyan,
     #[serde(alias = "Verde")]
     Green,
@@ -144,10 +155,13 @@ impl LightColor {
 pub struct PointLight {
     /// Position in meters (same space as the scene).
     pub pos: [f64; 3],
+    #[serde(alias = "cor")]
     pub color: LightColor,
     /// 0 to 1.5.
+    #[serde(alias = "intensidade")]
     pub intensity: f32,
     /// Radius in meters.
+    #[serde(alias = "alcance")]
     pub range: f32,
 }
 
@@ -167,20 +181,29 @@ impl Default for PointLight {
 pub struct Lighting {
     pub preset: Preset,
     /// Main light: rotation and elevation in degrees. `None` = the finishing-pass direction (the scene comes out like the render).
+    #[serde(alias = "direcao")]
     pub direction: Option<[f32; 2]>,
     /// Main light intensity (1 = as in the finishing pass).
+    #[serde(alias = "sol")]
     pub sun: f32,
     /// Main light color: -1 cool, 0 neutral, 1 warm.
+    #[serde(alias = "sol_cor")]
     pub sun_color: f32,
     /// Ambient intensity (dark side, lines and shadows).
+    #[serde(alias = "ambiente")]
     pub ambient: f32,
+    #[serde(alias = "ambiente_cor")]
     pub ambient_color: f32,
     /// Cast shadow.
+    #[serde(alias = "sombras")]
     pub shadows: bool,
     /// How much lit objects (lamp, candle, screen, neon) light their surroundings (0 = none).
+    #[serde(alias = "acesos")]
     pub emissive_gain: f32,
     /// Radius of the lit objects' light, in meters.
+    #[serde(alias = "acesos_alcance")]
     pub emissive_range: f32,
+    #[serde(alias = "luzes")]
     pub lights: Vec<PointLight>,
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "cena"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "Cena: a viewer for finished pixel-art sprites and their maps, and a scene builder on the isometric grid"
