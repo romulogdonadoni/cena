@@ -169,6 +169,12 @@ impl Library {
                 Err(e) => b.errors.push(e),
             }
         }
+        for d in pack::list_legacy_packs(root) {
+            let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            b.errors.push(format!(
+                "{name}: pacote no formato antigo (pacote.json). Exporte de novo com o pacote_cena.py atual."
+            ));
+        }
         b
     }
 
@@ -617,5 +623,25 @@ mod tests {
         let s = open_file(Path::new(&path)).expect("scene opens");
         assert!(!s.items.is_empty());
         eprintln!("{}: {} items, lighting {:?}", s.name, s.items.len(), s.lighting.map(|l| l.preset));
+    }
+
+    /// Picking a pack folder opens its library; old-format packs are reported, not skipped silently.
+    #[test]
+    fn library_folder_picking() {
+        let base = std::env::temp_dir().join(format!("cena-lib-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("New")).unwrap();
+        std::fs::create_dir_all(base.join("Old")).unwrap();
+        std::fs::write(base.join("New").join("pack.json"), "{}").unwrap();
+        std::fs::write(base.join("Old").join("pacote.json"), "{}").unwrap();
+
+        assert_eq!(pack::resolve_root(&base.join("New")), base);
+        assert_eq!(pack::resolve_root(&base), base);
+        assert_eq!(pack::resolve_root(&base.join("Old")), base.join("Old"));
+
+        let lib = Library::open_file(&base);
+        assert!(lib.packs.is_empty());
+        assert!(lib.errors.iter().any(|e| e.starts_with("Old:") && e.contains("formato antigo")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

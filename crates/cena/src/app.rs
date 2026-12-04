@@ -626,7 +626,8 @@ impl CenaApp {
         app
     }
 
-    fn load_library(&mut self, root: PathBuf) {
+    fn load_library(&mut self, picked: PathBuf) {
+        let root = crate::pack::resolve_root(&picked);
         self.lib = Library::open_file(&root);
         self.root = Some(root);
         self.thumbs.clear();

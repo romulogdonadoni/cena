@@ -281,6 +281,31 @@ impl Pack {
     }
 }
 
+/// The library folder for a folder the user picked: picking one pack folder (the one
+/// holding `pack.json`) by mistake opens the library that contains it.
+pub fn resolve_root(picked: &Path) -> PathBuf {
+    if picked.join("pack.json").is_file()
+        && let Some(parent) = picked.parent()
+    {
+        return parent.to_path_buf();
+    }
+    picked.to_path_buf()
+}
+
+/// Subfolders written by the old Portuguese exporter (`pacote.json`), which this
+/// version cannot read; they need to be exported again.
+pub fn list_legacy_packs(root: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(root)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.join("pacote.json").is_file() && !p.join("pack.json").is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
 /// The packs in a folder: each subfolder with a `pack.json`.
 pub fn list_packs(root: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(root)
