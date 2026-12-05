@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub mod hierarchy;
+
+use hierarchy::Group;
 use crate::light::{LightColor, Lighting};
 use crate::composite::{self, Placed, Composite, Options};
 use crate::pack::{self, Camera, Pack, Sprite};
@@ -21,6 +24,12 @@ pub struct Item {
     /// This object's settings in the inspector (own light, shadow, animation). Defaults are not written to the file.
     #[serde(default, skip_serializing_if = "ItemSettings::is_default", alias = "ajustes")]
     pub settings: ItemSettings,
+    /// The hierarchy group the item is in (`None`: the top of the scene). See `hierarchy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u32>,
+    /// Its place among its siblings in the hierarchy (`None`: after them, in the order the items were added).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<i32>,
 }
 
 impl Item {
@@ -31,6 +40,8 @@ impl Item {
             pos,
             hidden: false,
             settings: ItemSettings::default(),
+            parent: None,
+            order: None,
         }
     }
 }
@@ -128,14 +139,18 @@ pub struct SceneFile {
     /// Scene lighting (older files don't have it: the finishing-pass lighting is used).
     #[serde(default, alias = "iluminacao")]
     pub lighting: Option<Lighting>,
+    /// The hierarchy's groups (older files have none: every item is at the top of the scene).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
 }
 
-pub fn save_scene(path: &Path, name: &str, items: &[Item], il: &Lighting) -> Result<(), String> {
+pub fn save_scene(path: &Path, name: &str, items: &[Item], groups: &[Group], il: &Lighting) -> Result<(), String> {
     let a = SceneFile {
         format_version: 1,
         name: name.to_owned(),
         items: items.to_vec(),
         lighting: Some(il.clone()),
+        groups: groups.to_vec(),
     };
     let txt = serde_json::to_string_pretty(&a).map_err(|e| e.to_string())?;
     std::fs::write(path, txt).map_err(|e| format!("{}: {e}", path.display()))
@@ -143,10 +158,12 @@ pub fn save_scene(path: &Path, name: &str, items: &[Item], il: &Lighting) -> Res
 
 pub fn open_file(path: &Path) -> Result<SceneFile, String> {
     let txt = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let a: SceneFile = serde_json::from_str(&txt).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut a: SceneFile = serde_json::from_str(&txt).map_err(|e| format!("{}: {e}", path.display()))?;
     if a.format_version != 1 {
         return Err(format!("formato {} não suportado", a.format_version));
     }
+    // a hand-edited file may point at groups that are not there
+    hierarchy::repair(&mut a.items, &mut a.groups);
     Ok(a)
 }
 
@@ -513,22 +530,29 @@ pub fn paint(
         .collect()
 }
 
-/// Outline edges of an item in the composite: (x, y, horizontal) in global grid pixels.
-pub fn outline(m: &Composite, item: usize) -> Vec<(i32, i32, bool)> {
-    let it = item as i32;
+/// Outline edges of the selected items in the composite, each item outlined on its own (two selected items side by
+/// side still show the line between them): (x, y, horizontal) in global grid pixels.
+pub fn outline(m: &Composite, selected: &[usize]) -> Vec<(i32, i32, bool)> {
     let mut v = Vec::new();
-    let inside = |x: i32, y: i32| -> bool {
-        x >= 0
-            && y >= 0
-            && (x as usize) < m.w
-            && (y as usize) < m.h
-            && m.item[y as usize * m.w + x as usize] == it
+    let Some(&last) = selected.iter().max() else { return v };
+    let mut picked = vec![false; last + 1];
+    for &s in selected {
+        picked[s] = true;
+    }
+    let at = |x: i32, y: i32| -> i32 {
+        if x >= 0 && y >= 0 && (x as usize) < m.w && (y as usize) < m.h {
+            m.item[y as usize * m.w + x as usize]
+        } else {
+            -1
+        }
     };
     for y in 0..m.h as i32 {
         for x in 0..m.w as i32 {
-            if !inside(x, y) {
+            let it = at(x, y);
+            if it < 0 || !picked.get(it as usize).copied().unwrap_or(false) {
                 continue;
             }
+            let inside = |x: i32, y: i32| at(x, y) == it;
             let (gx, gy) = (x + m.gx0, y + m.gy0);
             if !inside(x, y - 1) {
                 v.push((gx, gy, true));
@@ -638,6 +662,51 @@ mod tests {
         let again: SceneFile = serde_json::from_str(&out).expect("round trip");
         assert_eq!(again.items, s.items);
         assert_eq!(again.lighting, s.lighting);
+    }
+
+    /// A scene saved by 0.1.5 (English keys, no hierarchy groups) still opens: every item at the top.
+    const SCENE_0_1_5: &str = r#"{
+      "format_version": 1,
+      "name": "Sala",
+      "items": [
+        {"pack": "Banheiro", "sprite": "R_Vaso", "pos": [10, 4, 0]},
+        {"pack": "Banheiro", "sprite": "R_Pia", "pos": [12, 4, 0], "hidden": true}
+      ]
+    }"#;
+
+    #[test]
+    fn opens_scenes_saved_before_hierarchy_groups() {
+        for txt in [LEGACY_SCENE, SCENE_0_1_5] {
+            let s: SceneFile = serde_json::from_str(txt).expect("scene parses");
+            assert!(s.groups.is_empty());
+            assert!(s.items.iter().all(|i| i.parent.is_none() && i.order.is_none()));
+            let t = super::hierarchy::Tree::new(&s.items, &s.groups);
+            let order: Vec<_> = t.order();
+            assert_eq!(order, (0..s.items.len()).map(super::hierarchy::Node::Item).collect::<Vec<_>>());
+            // and the file written back has no hierarchy keys at all
+            let out = serde_json::to_string(&s).unwrap();
+            for key in ["groups", "parent", "order"] {
+                assert!(!out.contains(key), "{key} written for a scene without groups: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn hierarchy_groups_are_saved_in_the_scene_file() {
+        use super::hierarchy::{self, Node};
+        let mut s: SceneFile = serde_json::from_str(SCENE_0_1_5).unwrap();
+        let g = hierarchy::group_nodes(&mut s.items, &mut s.groups, &[Node::Item(1)], "Pia".into()).unwrap();
+        s.groups[0].hidden = true;
+        let path = std::env::temp_dir().join(format!("cena-groups-test-{}.cena.json", std::process::id()));
+        save_scene(&path, &s.name, &s.items, &s.groups, &Lighting::default()).unwrap();
+        let back = open_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(back.groups, s.groups);
+        assert_eq!(back.items, s.items);
+        assert_eq!(back.items[1].parent, Some(g));
+        let t = hierarchy::Tree::new(&back.items, &back.groups);
+        assert_eq!(t.order(), [Node::Item(0), Node::Group(g), Node::Item(1)]);
+        assert_eq!(t.hidden_flags(), [false, true]);
     }
 
     /// Opens a real scene file when `CENA_TEST_SCENE` points to one (skipped otherwise).

@@ -1,7 +1,10 @@
 //! App shell: header (which is the title bar), sprite library, composition canvas, inspector,
 //! shortcuts and the screen-capture mode.
 
-use std::collections::HashMap;
+mod hierarchy_panel;
+mod library_panel;
+
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use eframe::egui::{
@@ -15,6 +18,7 @@ use kit::{ContextMenu, MenuItem, Popover, ThemeConfig, ThemeMode, ToolButton, We
 use serde::{Deserialize, Serialize};
 
 use crate::docking::{MAIN_DOCK, Maximized, Tab};
+use crate::scene::hierarchy::{self, Clip, Group, Node, Tree};
 use crate::scene::{self, Library, Item, MapKind};
 use crate::gizmo::{self, Handle, Gizmo};
 use crate::light::{self, LightColor, Lighting, LitImage, PointLight, Preset};
@@ -23,7 +27,6 @@ use crate::pack::Kind;
 
 const HEADER_H: f32 = 52.0;
 const STATUS_H: f32 = 30.0;
-const CELL: f32 = 60.0;
 const ZOOM_MAX: i32 = 16;
 /// Animation frames whose composition and lit image are kept (the candle loops over 12).
 const MEMO_FRAMES: usize = 32;
@@ -38,14 +41,46 @@ struct LightDrag {
     pointer0: [f64; 2],
 }
 
+/// The scene as undo keeps it: the items and the hierarchy's groups.
+#[derive(Clone, PartialEq)]
+struct Snapshot {
+    items: Vec<Item>,
+    groups: Vec<Group>,
+}
+
 /// Item being dragged on the canvas: where it started (grid position and pointer in grid pixels).
 struct Drag {
     item: usize,
     pos0: [i32; 3],
     pointer0: [f64; 2],
-    before: Vec<Item>,
+    before: Snapshot,
     /// Gizmo handle being dragged (`None` = the sprite itself: free on the floor; Shift = height).
     handle: Option<Handle>,
+    /// The other selected items, moving along by the same steps, and where each started.
+    others: Vec<(usize, [i32; 3])>,
+}
+
+/// Where the canvas drew the scene on the last frame (capture scripts point at items with it).
+#[derive(Clone, Copy)]
+struct View {
+    center: [f64; 2],
+    zoom: f64,
+    c_phys: [f64; 2],
+    ppp: f64,
+}
+
+/// A folder of the library's tree: a pack, or a part of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum LibSection {
+    /// The whole pack.
+    #[default]
+    All,
+    /// Its objects (furniture and what goes on it).
+    Objects,
+    /// Its floor and wall pieces.
+    Backdrop,
+    /// One of the pack's groups (the piece the objects rest on, or a kind of floor or wall).
+    Group(String),
 }
 
 /// Actions on the selected item (floating bar, right-click menu and inspector).
@@ -85,12 +120,23 @@ pub struct CenaApp {
     name: String,
     #[serde(skip)]
     items: Vec<Item>,
+    /// The hierarchy's groups (see `scene::hierarchy`).
     #[serde(skip)]
-    sel: Option<usize>,
+    groups: Vec<Group>,
+    /// What is selected, in the order it was picked: items and hierarchy groups (a group stands for everything inside
+    /// it). The last one is the active one: the gizmo sits on it and the inspector shows it.
     #[serde(skip)]
-    undo: Vec<Vec<Item>>,
+    selection: Vec<Node>,
+    /// Where a Shift+click range starts in the hierarchy.
     #[serde(skip)]
-    redo: Vec<Vec<Item>>,
+    select_anchor: Option<Node>,
+    #[serde(skip)]
+    undo: Vec<Snapshot>,
+    #[serde(skip)]
+    redo: Vec<Snapshot>,
+    /// What Ctrl+C copied (it goes to the system clipboard too).
+    #[serde(skip)]
+    clipboard: Option<Clip>,
     #[serde(skip)]
     modified: bool,
     #[serde(skip)]
@@ -107,9 +153,9 @@ pub struct CenaApp {
     thumbs: HashMap<(usize, usize), TextureHandle>,
     #[serde(skip)]
     outline: Vec<(i32, i32, bool)>,
-    /// Which selection the cached outline belongs to (`None` = needs recomputing).
+    /// Which selected items the cached outline belongs to (`None` = needs recomputing).
     #[serde(skip)]
-    outline_of: Option<Option<usize>>,
+    outline_of: Option<Vec<usize>>,
     #[serde(skip)]
     center: [f64; 2],
     #[serde(skip)]
@@ -224,12 +270,46 @@ pub struct CenaApp {
     script_pointer: Pos2,
     #[serde(skip)]
     script_hold: Option<f64>,
+    /// How many entries the script had, and since when (a step whose input cannot go on is dropped after a while).
+    #[serde(skip)]
+    script_progress: Option<(usize, f64)>,
     /// Which composite pixels show the floor (for the floor grid), and the composition they were found in.
     #[serde(skip)]
     floor_mask: Option<((u64, [i32; 4]), Vec<bool>)>,
     /// The last selection the hierarchy has already shown (selecting on the canvas scrolls the hierarchy to the item).
     #[serde(skip)]
     hierarchy_scroll: Option<usize>,
+    /// A different scene came in: the hierarchy starts again from its top.
+    #[serde(skip)]
+    hierarchy_to_top: bool,
+    /// Hierarchy groups shown closed.
+    #[serde(skip)]
+    collapsed: HashSet<u32>,
+    /// A group being renamed in the hierarchy: its id, the text so far, and whether the field already has the focus.
+    #[serde(skip)]
+    renaming: Option<(u32, String, bool)>,
+    /// Hierarchy rows being dragged, and where they would drop.
+    #[serde(skip)]
+    hierarchy_drag: Option<Vec<Node>>,
+    #[serde(skip)]
+    hierarchy_drop: Option<hierarchy_panel::Drop>,
+    /// Where each hierarchy row was drawn on the last frame (capture scripts click them).
+    #[serde(skip)]
+    hierarchy_rows: Vec<(Node, Rect)>,
+    /// Where the canvas drew the scene on the last frame.
+    #[serde(skip)]
+    view: Option<View>,
+    /// The folder open in the library's tree (the pack is `open_pack`).
+    lib_section: LibSection,
+    /// Size of the library's thumbnails, 0 to 1 (its slider, as in Unity's Project window); the low end is a list.
+    lib_icon_size: f32,
+    /// Width of the library's tree while the tab is wide enough to show it beside the sprites.
+    lib_tree_width: f32,
+    /// The library's tree shows above the sprites while the tab is narrow (off: only its path, one line).
+    lib_tree_shown: bool,
+    /// Library tree folders shown open (pack names, and "pack/part" for their parts).
+    #[serde(skip)]
+    lib_open: HashSet<String>,
 }
 
 impl Default for CenaApp {
@@ -249,9 +329,12 @@ impl Default for CenaApp {
             search: String::new(),
             name: "Cena nova".into(),
             items: Vec::new(),
-            sel: None,
+            groups: Vec::new(),
+            selection: Vec::new(),
+            select_anchor: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            clipboard: None,
             modified: false,
             composite: Composite::empty(),
             missing_list: Vec::new(),
@@ -305,8 +388,21 @@ impl Default for CenaApp {
             script: std::collections::VecDeque::new(),
             script_pointer: Pos2::ZERO,
             script_hold: None,
+            script_progress: None,
             floor_mask: None,
             hierarchy_scroll: None,
+            hierarchy_to_top: false,
+            collapsed: HashSet::new(),
+            renaming: None,
+            hierarchy_drag: None,
+            hierarchy_drop: None,
+            hierarchy_rows: Vec::new(),
+            view: None,
+            lib_section: LibSection::All,
+            lib_icon_size: library_panel::DEFAULT_ICON_SIZE,
+            lib_tree_width: 190.0,
+            lib_tree_shown: true,
+            lib_open: HashSet::new(),
         }
     }
 }
@@ -334,6 +430,20 @@ enum Scripted {
     ToBody(Tab),
     /// Moves the pointer to the middle of a button of the Scene tab's toolbar.
     ToControl(ToolbarControl),
+    /// Moves the pointer to the middle of a hierarchy row (waits until it has been drawn).
+    ToRow(Node),
+    /// Moves the pointer onto the eye of a hierarchy row.
+    ToEye(Node),
+    /// Moves the pointer onto an item on the canvas (its visible pixel nearest to the middle of them).
+    ToItem(usize),
+    /// Types text (into the field with the focus).
+    Type(&'static str),
+    /// Presses and releases the primary button with these modifiers held (Ctrl+click, Shift+click).
+    ClickWith(Modifiers),
+    /// Presses and releases a key with these modifiers held.
+    Key(Key, Modifiers),
+    /// The modifier keys change (held or let go).
+    Modifiers(Modifiers),
     /// Presses and releases the primary button. A hidden window paints about every 0.1 s, so each click takes one
     /// frame: two clicks on consecutive frames make a double-click well inside egui's 0.3 s.
     Click,
@@ -353,6 +463,9 @@ enum Scripted {
     /// Waits this many seconds (lets hover fades and repaints settle before the screenshot).
     Hold(f64),
 }
+
+/// Ctrl held (Ctrl is also the "command" key outside macOS).
+const CTRL: Modifiers = Modifiers { alt: false, ctrl: true, shift: false, mac_cmd: false, command: true };
 
 impl Scripted {
     fn double_click_title(tab: Tab) -> [Scripted; 4] {
@@ -378,15 +491,18 @@ fn shot_scene_steps() -> Option<Vec<CaptureStep>> {
         {
             app.name = file.name;
             app.items = file.items;
+            app.groups = file.groups;
+            app.reset_hierarchy_view();
             app.light = file.lighting.unwrap_or_default();
             app.light_dirty = true;
             if let Some(p) = app.items.first().and_then(|i| app.lib.pack(&i.pack)) {
                 app.open_pack = p;
             }
         }
-        app.sel = std::env::var("CENA_SHOT_SELECT")
+        let picked = std::env::var("CENA_SHOT_SELECT")
             .ok()
             .and_then(|sprite| app.items.iter().position(|i| i.sprite == sprite));
+        app.select_item(picked);
         app.docked = crate::docking::default_layout();
         app.maximized = None;
         app.dirty = true;
@@ -425,7 +541,19 @@ fn capture_steps() -> Vec<CaptureStep> {
         app.selected_light = None;
         app.scroll_to_end = false;
         app.scroll_to_object_card = false;
-        app.sel = None;
+        app.select(None);
+        app.reset_hierarchy_view();
+        app.hierarchy_drag = None;
+        app.hierarchy_drop = None;
+        app.hierarchy_rows.clear();
+        app.clipboard = None;
+        app.search.clear();
+        app.hierarchy_filter.clear();
+        app.lib_section = LibSection::All;
+        app.lib_icon_size = library_panel::DEFAULT_ICON_SIZE;
+        app.lib_tree_width = 190.0;
+        app.lib_tree_shown = true;
+        app.lib_open.clear();
         egui::Popup::close_all(ctx);
     }
     /// Places the animated candle on the floor, at `pos` (grid steps from the room corner).
@@ -435,11 +563,15 @@ fn capture_steps() -> Vec<CaptureStep> {
     }
     /// Simulates the selected item being dragged by `handle`, already moved `d` steps.
     fn pull(app: &mut CenaApp, handle: Handle, d: [i32; 3]) {
-        if let Some(s) = app.sel {
-            let before = app.items.clone();
+        if let Some(s) = app.sel() {
+            let before = app.snapshot();
             let pos0 = app.items[s].pos;
-            for k in 0..3 {
-                app.items[s].pos[k] += d[k];
+            let others: Vec<(usize, [i32; 3])> =
+                app.selected_items().into_iter().filter(|&j| j != s).map(|j| (j, app.items[j].pos)).collect();
+            for &j in std::iter::once(&s).chain(others.iter().map(|(j, _)| j)) {
+                for k in 0..3 {
+                    app.items[j].pos[k] += d[k];
+                }
             }
             app.drag = Some(Drag {
                 item: s,
@@ -447,6 +579,7 @@ fn capture_steps() -> Vec<CaptureStep> {
                 pointer0: [0.0, 0.0],
                 before,
                 handle: Some(handle),
+                others,
             });
             app.pinned_drag = true;
             app.dirty = true;
@@ -454,14 +587,85 @@ fn capture_steps() -> Vec<CaptureStep> {
     }
     fn select(app: &mut CenaApp, sprite: &str) {
         // accepts the already rotated object ("R_Board@90")
-        app.sel = app.items.iter().position(|i| {
+        let found = app.items.iter().position(|i| {
             i.sprite == sprite || i.sprite.split_once('@').is_some_and(|(b, _)| b == sprite)
         });
+        app.select_item(found);
         app.dirty = true;
+    }
+    /// The item showing `sprite` (the first one).
+    fn item(app: &CenaApp, sprite: &str) -> usize {
+        app.items.iter().position(|i| i.sprite == sprite).unwrap_or(usize::MAX)
+    }
+    fn row(app: &CenaApp, sprite: &str) -> Node {
+        Node::Item(item(app, sprite))
+    }
+    /// Groups the items showing these sprites, as a user would (`Agrupar seleção`), and names the group.
+    fn group(app: &mut CenaApp, name: &str, sprites: &[&str]) -> u32 {
+        let nodes: Vec<Node> = sprites.iter().map(|s| row(app, s)).filter(|n| app.tree().exists(*n)).collect();
+        let id = hierarchy::group_nodes(&mut app.items, &mut app.groups, &nodes, name.to_owned()).unwrap_or(0);
+        app.dirty = true;
+        id
+    }
+    /// Puts groups and items inside a group.
+    fn nest(app: &mut CenaApp, nodes: &[Node], into: u32) {
+        hierarchy::move_nodes(&mut app.items, &mut app.groups, nodes, Some(into), usize::MAX);
+    }
+    /// The bathroom grouped the way a user might: the shell, the bath (its bottles inside), the toilet corner and the
+    /// sink (with its towels); the rest stays at the top of the scene.
+    fn bathroom_groups(app: &mut CenaApp) -> [u32; 6] {
+        let shell: Vec<Node> = (0..app.items.len())
+            .filter(|&i| app.lib.sprite(&app.items[i]).is_some_and(|s| s.kind == Kind::Backdrop))
+            .map(Node::Item)
+            .chain([row(app, "P_Porta")])
+            .collect();
+        let shell = hierarchy::group_nodes(&mut app.items, &mut app.groups, &shell, "Piso e paredes".into()).unwrap_or(0);
+        let bath = group(app, "Banho", &["R_Banheira", "R_Box", "R_Chuveiro", "R_Tapete"]);
+        let bottles = group(app, "Na banheira", &["P_Patinho", "P_Xampu", "P_Xampu.001"]);
+        nest(app, &[Node::Group(bottles)], bath);
+        let sink = group(app, "Pia", &["R_Gabinete", "R_Espelheira", "P_CopoEscovas", "P_Saboneteira", "P_Luminaria"]);
+        let towels = group(app, "Toalhas", &["R_Toalheiro", "P_Toalha", "R_Argola", "P_ToalhaRosto"]);
+        nest(app, &[Node::Group(towels)], sink);
+        let toilet = group(app, "Vaso", &["R_Vaso", "P_RoloReserva", "R_Papel", "R_Lixeira", "R_Escova"]);
+        // the bath and the toilet dragged up, under the shell
+        hierarchy::move_nodes(&mut app.items, &mut app.groups, &[Node::Group(bath), Node::Group(toilet)], None, 1);
+        app.collapsed.extend([shell, bath, bottles, toilet]);
+        [shell, bath, bottles, sink, towels, toilet]
+    }
+    /// The cafeteria's two tables (each in a group of its own, inside "Mesas"), the counter and the wall.
+    fn cafeteria_groups(app: &mut CenaApp) -> [u32; 5] {
+        let t1 = group(app, "Mesa 1", &["R_Bistro1", "R_Chair1", "P_Croissant.001", "P_XicaraPires"]);
+        let t2 = group(app, "Mesa 2", &["R_Bistro2", "R_Chair2", "P_VasoFlor", "P_XicaraPires.001", "P_XicaraPires.002"]);
+        let tables = hierarchy::group_nodes(&mut app.items, &mut app.groups, &[Node::Group(t1), Node::Group(t2)], "Mesas".into())
+            .unwrap_or(0);
+        let counter = group(
+            app,
+            "Balcão",
+            &["R_Counter", "P_MaquinaEspresso", "P_Moedor", "P_PoteGorjeta", "P_Vitrine", "P_Xicara", "P_Xicara.001", "P_Xicara.002", "P_Xicara.003"],
+        );
+        let wall = group(
+            app,
+            "Parede",
+            &["P_Arandela", "P_Arandela.001", "P_LousaCardapio", "P_Pote", "P_Pote.001", "P_Prateleira", "P_Quadro", "P_Quadro.001", "P_Relogio", "P_SacoCafe", "P_SacoCafe.001", "P_SacoCafe.002"],
+        );
+        app.collapsed.extend([t2, counter, wall]);
+        [tables, t1, t2, counter, wall]
+    }
+    /// The default layout with a taller Hierarchy (it holds the nested groups), the Inspector below it.
+    fn tall_hierarchy(app: &mut CenaApp) {
+        use egui_stack::{DockRules, DockSpace, NodeIndex};
+        let mut space = DockSpace::new();
+        space.add_dock(crate::docking::MAIN_DOCK, DockRules::default(), vec![Tab::Scene]);
+        if let Some(tree) = space.dock_mut(crate::docking::MAIN_DOCK) {
+            let [center, _] = tree.split_left(NodeIndex::root(), 0.20, vec![Tab::Library]);
+            let [_, right] = tree.split_right(center, 0.74, vec![Tab::Hierarchy]);
+            tree.split_below(right, 0.60, vec![Tab::Inspector, Tab::Light]);
+        }
+        app.docked = egui_stack::Docked::new(egui_stack::layout::Layout::single(crate::docking::MAIN_DOCK), space);
     }
     /// Zooms the view in on the selected item.
     fn focus(app: &mut CenaApp, zoom: i32) {
-        if let Some(s) = app.sel
+        if let Some(s) = app.sel()
             && let Some((p, si)) = app.lib.resolve(&app.items[s])
         {
             let pk = &app.lib.packs[p];
@@ -492,7 +696,7 @@ fn capture_steps() -> Vec<CaptureStep> {
         ("light_toilet_moved", |a, c| {
             room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
             select(a, "R_Vaso");
-            if let Some(s) = a.sel {
+            if let Some(s) = a.sel() {
                 a.items[s].pos[1] -= 6;
             }
         }),
@@ -522,7 +726,7 @@ fn capture_steps() -> Vec<CaptureStep> {
             room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
             select(a, "R_Cesto");
             a.rotate_selection(2);
-            if let Some(s) = a.sel {
+            if let Some(s) = a.sel() {
                 a.items[s].pos[2] += 12;
             }
             focus(a, 5);
@@ -675,7 +879,7 @@ fn capture_steps() -> Vec<CaptureStep> {
             a.items[v].settings.light_color = Some(LightColor::Cool);
             a.items[v].settings.light_strength = 2.0;
             a.items[v].settings.light_range = 1.6;
-            a.sel = Some(v);
+            a.select_item(Some(v));
             a.light = Lighting::default();
             a.light.apply(Preset::Night);
             a.light_dirty = true;
@@ -689,7 +893,7 @@ fn capture_steps() -> Vec<CaptureStep> {
             if let Some(i) = a.items.iter().position(|i| i.sprite.contains("Vaso")) {
                 a.items[i].settings.casts_shadow = false;
                 a.items[i].settings.receives_light = false;
-                a.sel = Some(i);
+                a.select_item(Some(i));
             }
             a.light = Lighting::default();
             a.light.apply(Preset::LateAfternoon);
@@ -704,7 +908,7 @@ fn capture_steps() -> Vec<CaptureStep> {
                 let mut n = a.items[i].clone();
                 n.pos[0] += 16;
                 a.items.push(n);
-                a.sel = Some(a.items.len() - 1);
+                a.select_item(Some(a.items.len() - 1));
             }
             a.dirty = true;
         }),
@@ -877,6 +1081,236 @@ fn capture_steps() -> Vec<CaptureStep> {
             }
             a.play(&Scripted::double_click_title(Tab::Scene));
         }),
+        // ---- the Library, as Unity's Project window: narrow (the default side column: the tree above the sprites)
+        ("light_library_narrow", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            a.lib_section = LibSection::Objects;
+            a.lib_open.extend(["Banheiro".to_owned(), "Banheiro/Objetos".to_owned()]);
+        }),
+        ("dark_library_narrow", |a, c| {
+            room(a, c, ThemeMode::Dark, "Cafeteria", MapKind::Final);
+            a.lib_open.extend(["Cafeteria".to_owned(), "Cafeteria/Objetos".to_owned()]);
+            a.lib_section = LibSection::Group("R_Counter".into());
+        }),
+        // the tree folded into its path line, and the slider at its low end: a list
+        ("dark_library_narrow_list", |a, c| {
+            room(a, c, ThemeMode::Dark, "Banheiro", MapKind::Final);
+            a.lib_tree_shown = false;
+            a.lib_icon_size = 0.0;
+        }),
+        ("light_library_narrow_folded", |a, c| {
+            room(a, c, ThemeMode::Light, "Cafeteria", MapKind::Final);
+            a.lib_tree_shown = false;
+            a.lib_icon_size = 0.45;
+        }),
+        // wide (maximized by a real double-click on its title): the tree beside the sprites
+        ("light_library_wide", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            a.lib_open.extend(["Banheiro".to_owned(), "Banheiro/Objetos".to_owned(), "Banheiro/Piso e parede".to_owned()]);
+            a.lib_section = LibSection::Objects;
+            a.play(&Scripted::double_click_title(Tab::Library));
+        }),
+        ("dark_library_wide_big", |a, c| {
+            room(a, c, ThemeMode::Dark, "Cafeteria", MapKind::Final);
+            a.lib_open.extend(["Cafeteria".to_owned(), "Banheiro".to_owned()]);
+            a.lib_icon_size = 0.7;
+            a.play(&Scripted::double_click_title(Tab::Library));
+        }),
+        ("light_library_wide_list", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            a.lib_open.extend(["Banheiro".to_owned(), "Banheiro/Piso e parede".to_owned()]);
+            a.lib_section = LibSection::Backdrop;
+            a.lib_icon_size = 0.0;
+            a.play(&Scripted::double_click_title(Tab::Library));
+        }),
+        // a search looks in every pack
+        ("dark_library_wide_search", |a, c| {
+            room(a, c, ThemeMode::Dark, "Cafeteria", MapKind::Final);
+            a.search = "chair".into();
+            a.play(&Scripted::double_click_title(Tab::Library));
+        }),
+        // ---- the Hierarchy: groups the user made (nested, some closed), and a selection made by real clicks: the
+        // group "Banho" (it stands for everything inside), then Ctrl+click on the group "Vaso" and on the mirror
+        ("light_hierarchy_groups_multiselect", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            tall_hierarchy(a);
+            let [_, bath, _, _, _, toilet] = bathroom_groups(a);
+            let mirror = row(a, "R_Espelheira");
+            a.play(&[
+                Scripted::ToRow(Node::Group(bath)),
+                Scripted::Click,
+                Scripted::Hold(0.1),
+                Scripted::ToRow(Node::Group(toilet)),
+                Scripted::ClickWith(CTRL),
+                Scripted::Hold(0.1),
+                Scripted::ToRow(mirror),
+                Scripted::ClickWith(CTRL),
+                Scripted::Hold(0.1),
+            ]);
+        }),
+        // Shift+click picks the rows in between; Ctrl+click adds a group
+        ("dark_hierarchy_groups_range", |a, c| {
+            room(a, c, ThemeMode::Dark, "Cafeteria", MapKind::Final);
+            tall_hierarchy(a);
+            let [_, _, t2, _, _] = cafeteria_groups(a);
+            let (first, last) = (row(a, "R_Banquette"), row(a, "R_Plant"));
+            a.play(&[
+                Scripted::ToRow(first),
+                Scripted::Click,
+                Scripted::Hold(0.1),
+                Scripted::ToRow(last),
+                Scripted::ClickWith(Modifiers::SHIFT),
+                Scripted::Hold(0.1),
+                Scripted::ToRow(Node::Group(t2)),
+                Scripted::ClickWith(CTRL),
+                Scripted::Hold(0.1),
+            ]);
+        }),
+        // the right-click menu
+        ("light_hierarchy_menu", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            tall_hierarchy(a);
+            let [_, _, _, sink, _, _] = bathroom_groups(a);
+            a.play(&[Scripted::ToRow(Node::Group(sink)), Scripted::RightClick, Scripted::Hold(0.3)]);
+        }),
+        ("dark_hierarchy_menu", |a, c| {
+            room(a, c, ThemeMode::Dark, "Cafeteria", MapKind::Final);
+            tall_hierarchy(a);
+            cafeteria_groups(a);
+            let (first, last) = (row(a, "R_Banquette"), row(a, "R_Plant"));
+            a.play(&[
+                Scripted::ToRow(first),
+                Scripted::Click,
+                Scripted::ToRow(last),
+                Scripted::ClickWith(Modifiers::SHIFT),
+                Scripted::Hold(0.1),
+                Scripted::ToRow(row(a, "R_Board")),
+                Scripted::RightClick,
+                Scripted::Hold(0.3),
+            ]);
+        }),
+        // dragging a row onto a group (it would go inside: the group is framed), then letting go
+        ("light_hierarchy_drag_into_group", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            tall_hierarchy(a);
+            let [_, _, _, sink, _, toilet] = bathroom_groups(a);
+            a.collapsed.insert(sink);
+            let plant = row(a, "P_Jiboia");
+            a.play(&[
+                Scripted::ToRow(plant),
+                Scripted::Press,
+                Scripted::MoveBy(vec2(0.0, -6.0)),
+                Scripted::MoveBy(vec2(0.0, -6.0)),
+                Scripted::ToRow(Node::Group(toilet)),
+                Scripted::Hold(0.3),
+            ]);
+        }),
+        ("light_hierarchy_dropped_into_group", |a, _| {
+            a.play(&[Scripted::Release, Scripted::Hold(0.2)]);
+        }),
+        // dragging a row between rows: the line shows where it goes
+        ("dark_hierarchy_drag_reorder", |a, c| {
+            room(a, c, ThemeMode::Dark, "Cafeteria", MapKind::Final);
+            tall_hierarchy(a);
+            let [_, _, _, counter, _] = cafeteria_groups(a);
+            let plant = row(a, "R_Plant");
+            a.play(&[
+                Scripted::ToRow(plant),
+                Scripted::Press,
+                Scripted::MoveBy(vec2(0.0, -6.0)),
+                Scripted::MoveBy(vec2(0.0, -6.0)),
+                Scripted::ToRow(Node::Group(counter)),
+                Scripted::MoveBy(vec2(0.0, -9.0)),
+                Scripted::Hold(0.3),
+            ]);
+        }),
+        ("dark_hierarchy_dropped_reorder", |a, _| {
+            a.play(&[Scripted::Release, Scripted::Hold(0.2)]);
+        }),
+        // F2 renames the selected group: the name is selected, typed over, and Enter keeps it
+        ("light_hierarchy_renaming", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            tall_hierarchy(a);
+            let [_, _, _, sink, _, _] = bathroom_groups(a);
+            a.play(&[
+                Scripted::ToRow(Node::Group(sink)),
+                Scripted::Click,
+                Scripted::Hold(0.1),
+                Scripted::Key(Key::F2, Modifiers::NONE),
+                Scripted::Hold(0.2),
+                Scripted::Type("Pia e espelho"),
+                Scripted::Hold(0.2),
+            ]);
+        }),
+        ("light_hierarchy_renamed", |a, _| {
+            a.play(&[Scripted::Key(Key::Enter, Modifiers::NONE), Scripted::Hold(0.2)]);
+        }),
+        // the eye of a group hides everything inside it (the bath, the box, the shower, the rug and the bottles)
+        ("light_hierarchy_group_hidden", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            tall_hierarchy(a);
+            let [_, bath, _, _, _, _] = bathroom_groups(a);
+            a.collapsed.remove(&bath);
+            a.play(&[Scripted::ToEye(Node::Group(bath)), Scripted::Click, Scripted::Hold(0.2)]);
+        }),
+        // ---- several items picked on the canvas with Ctrl+click, moved together by a real drag, and undone in one step
+        ("dark_canvas_multiselect", |a, c| {
+            room(a, c, ThemeMode::Dark, "Cafeteria", MapKind::Final);
+            let (chair, table, plant) = (item(a, "R_Chair1"), item(a, "R_Bistro1"), item(a, "R_Plant"));
+            a.play(&[
+                Scripted::ToItem(chair),
+                Scripted::Click,
+                Scripted::Hold(0.1),
+                Scripted::ToItem(table),
+                Scripted::ClickWith(CTRL),
+                Scripted::Hold(0.1),
+                Scripted::ToItem(plant),
+                Scripted::ClickWith(CTRL),
+                Scripted::Hold(0.2),
+            ]);
+        }),
+        ("dark_canvas_multiselect_moving", |a, _| {
+            let plant = item(a, "R_Plant");
+            a.play(&[
+                Scripted::ToItem(plant),
+                Scripted::Press,
+                Scripted::MoveBy(vec2(8.0, 0.0)),
+                Scripted::MoveBy(vec2(30.0, 12.0)),
+                Scripted::MoveBy(vec2(30.0, 12.0)),
+                Scripted::Hold(0.3),
+            ]);
+        }),
+        ("dark_canvas_multiselect_moved", |a, _| {
+            a.play(&[Scripted::Release, Scripted::Hold(0.3)]);
+        }),
+        // Ctrl+Z puts all three back at once: the canvas matches "dark_canvas_multiselect" again
+        ("dark_canvas_multiselect_undone", |a, _| {
+            a.play(&[Scripted::Key(Key::Z, CTRL), Scripted::Hold(0.3)]);
+        }),
+        ("light_canvas_multiselect_moving", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            let (stool, basket, bin) = (item(a, "R_Banquinho"), item(a, "R_Cesto"), item(a, "R_Lixeira"));
+            a.play(&[
+                Scripted::ToItem(stool),
+                Scripted::Click,
+                Scripted::Hold(0.1),
+                Scripted::ToItem(basket),
+                Scripted::ClickWith(CTRL),
+                Scripted::Hold(0.1),
+                Scripted::ToItem(bin),
+                Scripted::ClickWith(Modifiers::SHIFT),
+                Scripted::Hold(0.1),
+                Scripted::ToItem(basket),
+                Scripted::Press,
+                Scripted::MoveBy(vec2(-8.0, 0.0)),
+                Scripted::MoveBy(vec2(-30.0, -10.0)),
+                Scripted::MoveBy(vec2(-30.0, -10.0)),
+                Scripted::Hold(0.3),
+            ]);
+        }),
+        ("light_canvas_multiselect_moved", |a, _| {
+            a.play(&[Scripted::Release, Scripted::Hold(0.3)]);
+        }),
     ]
 }
 
@@ -966,6 +1400,7 @@ impl CenaApp {
         {
             app.name = a.name;
             app.items = a.items;
+            app.groups = a.groups;
             if let Some(il) = a.lighting {
                 app.light = il;
             }
@@ -991,33 +1426,122 @@ impl CenaApp {
 
     // ------------------------------------------------------------------ editing
 
+    fn snapshot(&self) -> Snapshot {
+        Snapshot { items: self.items.clone(), groups: self.groups.clone() }
+    }
+
     /// Stores the state before a change (for undo).
     fn checkpoint(&mut self) {
-        self.undo.push(self.items.clone());
+        self.checkpoint_hierarchy();
+        self.dirty = true;
+    }
+
+    /// Like `checkpoint`, for a change only the hierarchy shows (a name, an order): the image stays as it is.
+    fn checkpoint_hierarchy(&mut self) {
+        let s = self.snapshot();
+        self.push_undo(s);
+    }
+
+    fn push_undo(&mut self, s: Snapshot) {
+        self.undo.push(s);
         if self.undo.len() > 300 {
             self.undo.remove(0);
         }
         self.redo.clear();
         self.modified = true;
+    }
+
+    fn restore(&mut self, s: Snapshot) -> Snapshot {
+        let now = Snapshot {
+            items: std::mem::replace(&mut self.items, s.items),
+            groups: std::mem::replace(&mut self.groups, s.groups),
+        };
+        self.keep_valid_selection();
+        self.renaming = None;
+        self.modified = true;
         self.dirty = true;
+        now
     }
 
     fn undo(&mut self) {
-        if let Some(v) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.items, v));
-            self.sel = self.sel.filter(|&s| s < self.items.len());
-            self.modified = true;
-            self.dirty = true;
+        if let Some(s) = self.undo.pop() {
+            let now = self.restore(s);
+            self.redo.push(now);
         }
     }
 
     fn redo(&mut self) {
-        if let Some(v) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.items, v));
-            self.sel = self.sel.filter(|&s| s < self.items.len());
-            self.modified = true;
-            self.dirty = true;
+        if let Some(s) = self.redo.pop() {
+            let now = self.restore(s);
+            self.undo.push(now);
         }
+    }
+
+    // ------------------------------------------------------------------ selection
+
+    fn tree(&self) -> Tree<'_> {
+        Tree::new(&self.items, &self.groups)
+    }
+
+    /// The selected items: those picked and those inside the picked groups.
+    fn selected_items(&self) -> Vec<usize> {
+        self.tree().expand(&self.selection)
+    }
+
+    /// The active item: the gizmo's and the inspector's (the last one picked; for a group, the first item inside).
+    fn sel(&self) -> Option<usize> {
+        match *self.selection.last()? {
+            Node::Item(i) => (i < self.items.len()).then_some(i),
+            Node::Group(g) => self.tree().items_in(g).first().copied(),
+        }
+    }
+
+    /// Selects only `n` (or nothing).
+    fn select(&mut self, n: Option<Node>) {
+        self.selection = n.into_iter().collect();
+        self.select_anchor = n;
+        if n.is_some() {
+            self.selected_light = None;
+        }
+    }
+
+    fn select_item(&mut self, i: Option<usize>) {
+        self.select(i.map(Node::Item));
+    }
+
+    /// Ctrl+click: adds `n` to the selection, or takes it out.
+    fn toggle_pick(&mut self, n: Node) {
+        match self.selection.iter().position(|m| *m == n) {
+            Some(k) => {
+                self.selection.remove(k);
+            }
+            None => self.selection.push(n),
+        }
+        self.select_anchor = Some(n);
+        self.selected_light = None;
+    }
+
+    /// Shift+click on the canvas: adds `n` (it becomes the active one).
+    fn add_pick(&mut self, n: Node) {
+        self.selection.retain(|m| *m != n);
+        self.selection.push(n);
+        self.select_anchor = Some(n);
+        self.selected_light = None;
+    }
+
+    /// Drops what no longer exists from the selection (after undo, a deletion).
+    fn keep_valid_selection(&mut self) {
+        let t = Tree::new(&self.items, &self.groups);
+        let mut seen = HashSet::new();
+        self.selection.retain(|n| t.exists(*n) && seen.insert(*n));
+        if self.select_anchor.is_some_and(|n| !t.exists(n)) {
+            self.select_anchor = None;
+        }
+    }
+
+    /// Whether each item shows (its own setting and its groups').
+    fn hidden_flags(&self) -> Vec<bool> {
+        self.tree().hidden_flags()
     }
 
     /// Grid steps the item snaps to when moved (the Scene toolbar's snap settings).
@@ -1100,33 +1624,214 @@ impl CenaApp {
         }
     }
 
+    /// Moves every selected item by the same steps: the active one's, snapped to its own snap (with several
+    /// selected they keep their places relative to each other).
     fn move_selection(&mut self, d: [i32; 3]) {
-        if let Some(s) = self.sel.filter(|&s| s < self.items.len()) {
+        let picked = self.selected_items();
+        if let Some(s) = self.sel()
+            && !picked.is_empty()
+        {
             self.checkpoint();
             // with snap, a key press moves one snap step (a module piece: one module); Shift's 16 steps stay 16
             let n = self.snap_of(&self.items[s]);
             let m = if n > 1 && d[2] == 0 { (n / d[0].abs().max(d[1].abs()).max(1)).max(1) } else { 1 };
+            let from = self.items[s].pos;
+            let mut to = from;
             for k in 0..3 {
-                self.items[s].pos[k] += d[k] * m;
+                to[k] += d[k] * m;
             }
-            self.items[s].pos = scene::snap(self.items[s].pos, n);
+            let to = scene::snap(to, n);
+            for i in picked {
+                for k in 0..3 {
+                    self.items[i].pos[k] += to[k] - from[k];
+                }
+            }
         }
     }
 
+    /// Deletes what is selected (a group with everything inside it).
     fn remove_selection(&mut self) {
-        if let Some(s) = self.sel.take().filter(|&s| s < self.items.len()) {
-            self.checkpoint();
-            self.items.remove(s);
+        let nodes = std::mem::take(&mut self.selection);
+        if nodes.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        hierarchy::delete(&mut self.items, &mut self.groups, &nodes);
+        self.select(None);
+    }
+
+    /// Duplicates what is selected: each copy next to its original in the hierarchy, 2 steps to the side.
+    fn duplicate_selection(&mut self) {
+        if self.selection.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let nodes = self.selection.clone();
+        let copies = hierarchy::duplicate(&mut self.items, &mut self.groups, &nodes, [2, 0, 0]);
+        self.select_anchor = copies.last().copied();
+        self.selection = copies;
+    }
+
+    /// Hides what is selected, or shows it when all of it is already hidden (a group as a whole).
+    fn toggle_hidden_selection(&mut self) {
+        let nodes = self.selection.clone();
+        self.toggle_hidden(&nodes);
+    }
+
+    fn toggle_hidden(&mut self, nodes: &[Node]) {
+        let hidden = |app: &Self, n: &Node| match *n {
+            Node::Item(i) => app.items.get(i).is_some_and(|it| it.hidden),
+            Node::Group(g) => app.groups.iter().any(|x| x.id == g && x.hidden),
+        };
+        if nodes.is_empty() {
+            return;
+        }
+        let hide = nodes.iter().any(|n| !hidden(self, n));
+        self.checkpoint();
+        for n in nodes {
+            match *n {
+                Node::Item(i) => {
+                    if let Some(it) = self.items.get_mut(i) {
+                        it.hidden = hide;
+                    }
+                }
+                Node::Group(g) => {
+                    if let Some(x) = self.groups.iter_mut().find(|x| x.id == g) {
+                        x.hidden = hide;
+                    }
+                }
+            }
         }
     }
 
-    fn duplicate_selection(&mut self) {
-        if let Some(s) = self.sel.filter(|&s| s < self.items.len()) {
-            self.checkpoint();
-            let mut it = self.items[s].clone();
-            it.pos[0] += 2;
-            self.items.push(it);
-            self.sel = Some(self.items.len() - 1);
+    /// Copies what is selected, to Cena's clipboard and to the system's (as text, for another Cena window).
+    fn copy_selection(&mut self, ctx: &egui::Context) {
+        if self.selection.is_empty() {
+            return;
+        }
+        let clip = hierarchy::copy(&self.items, &self.groups, &self.selection);
+        ctx.copy_text(clip.to_text());
+        self.clipboard = Some(clip);
+    }
+
+    /// Pastes a clip next to the active node (in its group), or at the end of the scene. Pasting where the copied
+    /// items still are moves the copies 2 steps to the side, as Duplicate does.
+    fn paste(&mut self, clip: Option<Clip>) {
+        let Some(clip) = clip.or_else(|| self.clipboard.clone()) else { return };
+        let offset = if clip.items.iter().all(|c| {
+            self.items.iter().any(|it| it.pack == c.pack && it.sprite == c.sprite && it.pos == c.pos)
+        }) {
+            [2, 0, 0]
+        } else {
+            [0, 0, 0]
+        };
+        let (parent, at) = match self.selection.last() {
+            Some(&n) => {
+                let t = self.tree();
+                let parent = t.parent(n);
+                let at = t.children(parent).iter().position(|m| *m == n).map(|k| k + 1);
+                (parent, at)
+            }
+            None => (None, None),
+        };
+        self.checkpoint();
+        let top = hierarchy::paste(&mut self.items, &mut self.groups, &clip, parent, at, offset);
+        self.select_anchor = top.last().copied();
+        self.selection = top;
+    }
+
+    /// A new empty group: next to the active node (in its group), or at the end of the scene. Its name is ready to
+    /// be typed over.
+    fn create_group(&mut self) {
+        let (parent, at) = match self.selection.last() {
+            Some(&n) => {
+                let t = self.tree();
+                let parent = t.parent(n);
+                let at = t.children(parent).iter().position(|m| *m == n).map_or(usize::MAX, |k| k + 1);
+                (parent, at)
+            }
+            None => (None, usize::MAX),
+        };
+        self.checkpoint_hierarchy();
+        let name = hierarchy::new_group_name(&self.groups);
+        let id = hierarchy::create_group(&mut self.items, &mut self.groups, parent, at, name.clone());
+        self.select(Some(Node::Group(id)));
+        self.renaming = Some((id, name, false));
+    }
+
+    /// Puts what is selected in a new group, made where the first of it was. Its name is ready to be typed over.
+    fn group_selection(&mut self) {
+        if self.selection.is_empty() {
+            return;
+        }
+        self.checkpoint_hierarchy();
+        let name = hierarchy::new_group_name(&self.groups);
+        let nodes = self.selection.clone();
+        if let Some(id) = hierarchy::group_nodes(&mut self.items, &mut self.groups, &nodes, name.clone()) {
+            self.collapsed.remove(&id);
+            self.select(Some(Node::Group(id)));
+            self.renaming = Some((id, name, false));
+        }
+    }
+
+    /// Undoes the selected groups: what was inside takes their place, and stays selected.
+    fn ungroup_selection(&mut self) {
+        let groups: Vec<u32> = self
+            .selection
+            .iter()
+            .filter_map(|n| match n {
+                Node::Group(g) => Some(*g),
+                Node::Item(_) => None,
+            })
+            .collect();
+        if groups.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let mut freed = Vec::new();
+        for g in groups {
+            freed.extend(hierarchy::ungroup(&mut self.items, &mut self.groups, g));
+        }
+        self.selection.retain(|n| matches!(n, Node::Item(_)));
+        self.selection.extend(freed);
+        self.keep_valid_selection();
+        self.select_anchor = self.selection.last().copied();
+    }
+
+    /// Selects what is inside the selected groups (each item and each group in them) instead of the groups.
+    fn select_children(&mut self) {
+        let t = self.tree();
+        let mut out: Vec<Node> = Vec::new();
+        for &n in &self.selection {
+            match n {
+                Node::Group(g) => {
+                    let inside: HashSet<Node> = t
+                        .groups_in(g)
+                        .into_iter()
+                        .skip(1)
+                        .map(Node::Group)
+                        .chain(t.items_in(g).into_iter().map(Node::Item))
+                        .collect();
+                    out.extend(t.order().into_iter().filter(|m| inside.contains(m)));
+                }
+                Node::Item(_) => out.push(n),
+            }
+        }
+        let mut seen = HashSet::new();
+        out.retain(|n| seen.insert(*n));
+        self.select_anchor = out.last().copied();
+        self.selection = out;
+    }
+
+    /// Renames a group (an empty name keeps the old one).
+    fn rename_group(&mut self, id: u32, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || self.groups.iter().any(|g| g.id == id && g.name == name) {
+            return;
+        }
+        self.checkpoint_hierarchy();
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
+            g.name = name.to_owned();
         }
     }
 
@@ -1141,32 +1846,42 @@ impl CenaApp {
         }
     }
 
-    /// The selected item has all 4 orientations in the pack.
+    /// A selected item has all 4 orientations in the pack.
     fn can_rotate(&self) -> bool {
-        self.sel
-            .filter(|&s| s < self.items.len())
-            .and_then(|s| scene::rotated(&self.lib, &self.items[s], 1))
-            .is_some()
+        self.selected_items()
+            .into_iter()
+            .any(|s| scene::rotated(&self.lib, &self.items[s], 1).is_some())
     }
 
-    /// Rotates the selected item around its pivot (the grid position does not change).
+    /// Rotates each selected item around its own pivot (the grid positions do not change).
     fn rotate_selection(&mut self, quarter_turns: i32) {
-        if let Some(s) = self.sel.filter(|&s| s < self.items.len())
-            && let Some(id) = scene::rotated(&self.lib, &self.items[s], quarter_turns)
-        {
+        let turned: Vec<(usize, String)> = self
+            .selected_items()
+            .into_iter()
+            .filter_map(|s| scene::rotated(&self.lib, &self.items[s], quarter_turns).map(|id| (s, id)))
+            .collect();
+        if !turned.is_empty() {
             self.checkpoint();
-            self.items[s].sprite = id;
+            for (s, id) in turned {
+                self.items[s].sprite = id;
+            }
         }
     }
 
-    /// Lowers (or raises) the item until its base touches the floor.
+    /// Lowers (or raises) each selected item until its base touches the floor.
     fn drop_selection(&mut self) {
-        if let Some(s) = self.sel.filter(|&s| s < self.items.len())
-            && let Some((p, si)) = self.lib.resolve(&self.items[s])
-        {
-            let k = scene::floor_elevation(&self.lib.packs[p], &self.lib.packs[p].sprites[si]);
-            if self.items[s].pos[2] != k {
-                self.checkpoint();
+        let moved: Vec<(usize, i32)> = self
+            .selected_items()
+            .into_iter()
+            .filter_map(|s| {
+                let (p, si) = self.lib.resolve(&self.items[s])?;
+                let k = scene::floor_elevation(&self.lib.packs[p], &self.lib.packs[p].sprites[si]);
+                (self.items[s].pos[2] != k).then_some((s, k))
+            })
+            .collect();
+        if !moved.is_empty() {
+            self.checkpoint();
+            for (s, k) in moved {
                 self.items[s].pos[2] = k;
             }
         }
@@ -1193,13 +1908,22 @@ impl CenaApp {
             self.checkpoint();
         }
         self.items = self.lib.original_scene(p);
+        self.groups.clear();
+        self.reset_hierarchy_view();
         self.name = self.lib.packs[p].name.clone();
         self.open_pack = p;
         self.file = None;
-        self.sel = None;
+        self.select(None);
         self.modified = false;
         self.dirty = true;
         self.fit_view = true;
+    }
+
+    /// A different scene came in: its groups start open, nothing is being renamed and the hierarchy shows its top.
+    fn reset_hierarchy_view(&mut self) {
+        self.collapsed.clear();
+        self.renaming = None;
+        self.hierarchy_to_top = true;
     }
 
     fn new_scene(&mut self) {
@@ -1207,9 +1931,11 @@ impl CenaApp {
             self.checkpoint();
         }
         self.items.clear();
+        self.groups.clear();
+        self.reset_hierarchy_view();
         self.name = "Cena nova".into();
         self.file = None;
-        self.sel = None;
+        self.select(None);
         self.modified = false;
         self.dirty = true;
     }
@@ -1233,7 +1959,7 @@ impl CenaApp {
         let it = self.item_at(p, s, target);
         self.checkpoint();
         self.items.push(it);
-        self.sel = Some(self.items.len() - 1);
+        self.select_item(Some(self.items.len() - 1));
     }
 
     // ------------------------------------------------------------------ files
@@ -1259,7 +1985,7 @@ impl CenaApp {
                 .trim_end_matches(".cena")
                 .to_owned();
         }
-        match scene::save_scene(&path, &self.name, &self.items, &self.light) {
+        match scene::save_scene(&path, &self.name, &self.items, &self.groups, &self.light) {
             Ok(()) => {
                 self.file = Some(path);
                 self.modified = false;
@@ -1284,11 +2010,13 @@ impl CenaApp {
                 }
                 self.name = a.name;
                 self.items = a.items;
+                self.groups = a.groups;
+                self.reset_hierarchy_view();
                 self.light = a.lighting.unwrap_or_default();
                 self.selected_light = None;
                 self.light_dirty = true;
                 self.file = Some(path);
-                self.sel = None;
+                self.select(None);
                 self.modified = false;
                 self.dirty = true;
                 self.fit_view = true;
@@ -1366,7 +2094,19 @@ impl CenaApp {
         } else {
             0.0
         };
-        let (eff, signature, animated) = scene::effective_items(&self.lib, &self.items, t);
+        // a hidden group hides everything inside it
+        let hidden = self.hidden_flags();
+        let shown: std::borrow::Cow<[Item]> = if self.groups.iter().any(|g| g.hidden) {
+            self.items
+                .iter()
+                .zip(&hidden)
+                .map(|(it, &h)| Item { hidden: h, ..it.clone() })
+                .collect::<Vec<_>>()
+                .into()
+        } else {
+            (&self.items[..]).into()
+        };
+        let (eff, signature, animated) = scene::effective_items(&self.lib, &shown, t);
         // an edit (not just the next animation frame) invalidates every frame computed so far
         if self.dirty || eff.len() != self.effective_items.len() {
             self.layout_version += 1;
@@ -1413,7 +2153,7 @@ impl CenaApp {
             self.composite = m;
             self.missing_list = f
                 .into_iter()
-                .filter(|&i| !self.items.get(i).is_some_and(|it| it.hidden))
+                .filter(|&i| !hidden.get(i).copied().unwrap_or(false))
                 .collect();
             self.dirty = false;
             self.serial = key;
@@ -1459,12 +2199,10 @@ impl CenaApp {
             self.light_dirty = false;
             self.image_dirty = true;
         }
-        let sel = self.sel.filter(|&s| s < self.items.len());
-        if self.outline_of != Some(sel) {
-            self.outline = sel
-                .map(|s| scene::outline(&self.composite, s))
-                .unwrap_or_default();
-            self.outline_of = Some(sel);
+        let picked = self.selected_items();
+        if self.outline_of.as_ref() != Some(&picked) {
+            self.outline = scene::outline(&self.composite, &picked);
+            self.outline_of = Some(picked);
         }
         if self.image_dirty {
             let m = &self.composite;
@@ -1548,6 +2286,45 @@ impl CenaApp {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        // the hierarchy's: group (Ctrl+G), ungroup (Ctrl+Shift+G), new empty group (Ctrl+Shift+N), select all
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(cmd | shift, Key::G))) {
+            self.ungroup_selection();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(cmd, Key::G))) {
+            self.group_selection();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(cmd | shift, Key::N))) {
+            self.create_group();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(cmd, Key::A))) {
+            let top = self.tree().children(None).to_vec();
+            self.select_anchor = top.last().copied();
+            self.selection = top;
+            self.selected_light = None;
+        }
+        // Ctrl+C and Ctrl+V arrive as copy and paste events (the paste carries the system clipboard's text)
+        let (copy, paste) = ctx.input_mut(|i| {
+            let mut copy = false;
+            let mut paste = None;
+            i.events.retain(|e| match e {
+                egui::Event::Copy => {
+                    copy = true;
+                    false
+                }
+                egui::Event::Paste(text) => {
+                    paste = Some(text.clone());
+                    false
+                }
+                _ => true,
+            });
+            (copy, paste)
+        });
+        if copy {
+            self.copy_selection(ctx);
+        }
+        if let Some(text) = paste {
+            self.paste(Clip::from_text(&text));
+        }
         // Shift+Space: maximizes the tab under the pointer, or restores the layout (as in Unity)
         if ctx.input_mut(|i| i.consume_shortcut(&sc(shift, Key::Space))) {
             self.maximize_request = match &self.maximized {
@@ -1579,6 +2356,8 @@ impl CenaApp {
                     Key::Num7,
                     Key::L,
                     Key::R,
+                    Key::H,
+                    Key::F2,
                 ]
                 .map(|k| i.key_pressed(k)),
             )
@@ -1598,7 +2377,7 @@ impl CenaApp {
             }
         }
         if keys[6] || keys[7] {
-            if self.sel.is_none() && self.selected_light.is_some() {
+            if self.selection.is_empty() && self.selected_light.is_some() {
                 self.remove_light();
             } else {
                 self.remove_selection();
@@ -1607,12 +2386,25 @@ impl CenaApp {
         if keys[8] {
             if self.fresh.is_some() {
                 self.fresh = None;
+            } else if self.hierarchy_drag.is_some() {
+                self.hierarchy_drag = None;
+                self.hierarchy_drop = None;
             } else if self.placing_light {
                 self.placing_light = false;
             } else {
-                self.sel = None;
+                self.select(None);
                 self.selected_light = None;
             }
+        }
+        if keys[19] && !cmd_on {
+            self.toggle_hidden_selection();
+        }
+        // F2 renames the selected group
+        if keys[20]
+            && let [Node::Group(g)] = self.selection[..]
+            && let Some(name) = self.groups.iter().find(|x| x.id == g).map(|x| x.name.clone())
+        {
+            self.renaming = Some((g, name, false));
         }
         if keys[17] && !cmd_on {
             self.placing_light = !self.placing_light;
@@ -1809,203 +2601,7 @@ impl CenaApp {
         });
     }
 
-    // ------------------------------------------------------------------ library
-
-    fn library(&mut self, ui: &mut Ui) {
-        let tk = t(ui);
-        let ctx = ui.ctx().clone();
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(text("Pacotes de sprites", 12.0, Weight::Medium).color(tk.muted_foreground));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let hint = match &self.root {
-                    Some(r) => format!("Pasta da biblioteca: {}", r.display()),
-                    None => "Escolher a pasta da biblioteca".into(),
-                };
-                if ui
-                    .add(Button::icon_only(Icon::Folder).ghost().xs())
-                    .tooltip(hint)
-                    .clicked()
-                {
-                    self.pick_root();
-                }
-            });
-        });
-        ui.add_space(8.0);
-        if self.lib.packs.is_empty() {
-            Alert::new(if self.root.is_some() {
-                "Nenhum pacote nesta pasta"
-            } else {
-                "Escolha a biblioteca"
-            })
-            .description(
-                "A biblioteca é uma pasta com um pacote por subpasta (pack.json, sprites e shadow_maps).",
-            )
-            .icon(Icon::PackageOpen)
-            .show(ui);
-            ui.add_space(8.0);
-            if ui
-                .add(
-                    Button::new("Escolher pasta")
-                        .icon(Icon::FolderOpen)
-                        .full_width(),
-                )
-                .clicked()
-            {
-                self.pick_root();
-            }
-            for e in self.lib.errors.clone() {
-                ui.add_space(6.0);
-                Alert::new("Pacote com erro")
-                    .description(e)
-                    .icon(Icon::CircleAlert)
-                    .destructive()
-                    .show(ui);
-            }
-            return;
-        }
-        let mut p = self.open_pack.min(self.lib.packs.len() - 1);
-        let opts: Vec<(usize, String)> = self
-            .lib
-            .packs
-            .iter()
-            .enumerate()
-            .map(|(i, pc)| {
-                let n = pc.sprites.iter().filter(|s| !s.variant).count();
-                (i, format!("{} · {n} sprites", pc.name))
-            })
-            .collect();
-        ui.add(
-            Select::new("cena-pacote", &mut p)
-                .options(opts)
-                .icon(Icon::Package)
-                .width(ui.available_width()),
-        );
-        self.open_pack = p;
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.add(
-                Input::new(&mut self.search)
-                    .sm()
-                    .icon(Icon::Search)
-                    .placeholder("Buscar sprite…")
-                    .width(ui.available_width() - 112.0)
-                    .id_salt("cena-busca"),
-            );
-            if ui
-                .add(Button::new("Abrir sala").icon(Icon::House).outline().sm())
-                .tooltip("Carrega a cena original deste pacote")
-                .clicked()
-            {
-                self.open_room(p);
-            }
-        });
-        for e in self.lib.errors.clone() {
-            ui.add_space(6.0);
-            Alert::new("Pacote com erro")
-                .description(e)
-                .icon(Icon::CircleAlert)
-                .destructive()
-                .show(ui);
-        }
-        ui.add_space(8.0);
-        kit::separator(ui);
-
-        let search = self.search.to_lowercase();
-        let pk = &self.lib.packs[p];
-        let groups = pk.groups();
-        let filtered = |kind: Kind, g: Option<&str>| -> Vec<usize> {
-            let mut ids: Vec<usize> = pk
-                .sprites
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| {
-                    s.kind == kind
-                        && !s.variant
-                        && g.is_none_or(|g| s.group == g)
-                        && (search.is_empty() || s.id.to_lowercase().contains(&search))
-                })
-                .map(|(i, _)| i)
-                .collect();
-            // objects stay next to the piece they rest on
-            ids.sort_by_key(|&i| groups.iter().position(|g| *g == pk.sprites[i].group));
-            ids
-        };
-        let mut list: Vec<(String, Vec<usize>)> =
-            vec![("Objetos".to_owned(), filtered(Kind::Object, None))];
-        for g in &groups {
-            if pk
-                .sprites
-                .iter()
-                .any(|s| s.group == *g && s.kind == Kind::Backdrop)
-            {
-                list.push((g.clone(), filtered(Kind::Backdrop, Some(g))));
-            }
-        }
-        list.retain(|(_, v)| !v.is_empty());
-        let mut clicked_item = None;
-        ScrollArea::vertical()
-            .id_salt("cena-biblioteca")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(6.0);
-                for (g, ids) in &list {
-                    kit::sidebar_group_label(ui, &format!("{} · {}", short_name(g), ids.len()));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                        for &s in ids {
-                            let tex = self.thumb(&ctx, p, s);
-                            let sp = &self.lib.packs[p].sprites[s];
-                            let (rect, resp) = ui
-                                .allocate_exact_size(vec2(CELL, CELL), Sense::click_and_drag());
-                            let backdrop = if resp.hovered() || self.fresh == Some((p, s)) {
-                                tk.accent
-                            } else {
-                                tk.muted
-                            };
-                            ui.painter().rect_filled(rect, tk.radius_md(), backdrop);
-                            let area = rect.shrink(5.0);
-                            let fit_scale = (area.width() / sp.w as f32).min(area.height() / sp.h as f32);
-                            let fit_scale = if fit_scale >= 1.0 { fit_scale.floor() } else { fit_scale };
-                            let r = Rect::from_center_size(
-                                area.center(),
-                                vec2(sp.w as f32, sp.h as f32) * fit_scale,
-                            );
-                            ui.painter().image(
-                                tex.id(),
-                                r,
-                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                            let where_text = if sp.kind == Kind::Backdrop {
-                                "piso/parede".to_owned()
-                            } else {
-                                format!("junto de {}", short_name(&sp.group))
-                            };
-                            let resp = resp.tooltip(format!(
-                                "{}
-{} × {} px · {where_text}
-Arraste para a tela, ou clique para pôr no centro",
-                                short_name(&sp.id),
-                                sp.w,
-                                sp.h,
-                            ));
-                            if resp.drag_started() {
-                                self.fresh = Some((p, s));
-                            }
-                            if resp.clicked() {
-                                clicked_item = Some(s);
-                            }
-                        }
-                    });
-                    ui.add_space(10.0);
-                }
-            });
-        if let Some(s) = clicked_item {
-            let c = self.center;
-            self.place(p, s, c);
-        }
-    }
+    // The Library tab is in `library_panel.rs`.
 
     // ------------------------------------------------------------------ canvas
 
@@ -2098,12 +2694,17 @@ Arraste para a tela, ou clique para pôr no centro",
             ]
         };
         self.pointer = resp.hover_pos().map(to_grid);
+        self.view = Some(View { center, zoom: z, c_phys, ppp });
         let item_at = |m: &Composite, g: [f64; 2]| -> Option<usize> {
             let q = m.idx(g[0].floor() as i32, g[1].floor() as i32)?;
             (m.item[q] >= 0).then(|| m.item[q] as usize)
         };
-        // move gizmo at the selected item's pivot (while dragging it stays at the starting pivot)
-        let sel_ok = self.sel.filter(|&s| s < self.items.len());
+        // move gizmo at the active item's pivot (while dragging it stays at the starting pivot); a hidden one has none
+        let sel_ok = self
+            .sel()
+            .filter(|&s| !self.effective_items.get(s).is_some_and(|e| e.sprite.is_empty()));
+        let picked = self.selected_items();
+        let mods = ui.input(|i| i.modifiers);
         let gz: Option<Gizmo> = sel_ok.and_then(|s| {
             let it = &self.items[s];
             let (p, si) = self.lib.resolve(it)?;
@@ -2155,8 +2756,8 @@ Arraste para a tela, ou clique para pôr no centro",
             && let Some(pp) = resp.interact_pointer_pos()
             && let Some(l) = light_at(pp)
         {
+            self.selection.clear();
             self.selected_light = Some(l);
-            self.sel = None;
             self.focus_tab = Some(Tab::Light);
             self.light_drag = Some(LightDrag {
                 light: l,
@@ -2203,25 +2804,38 @@ Arraste para a tela, ou clique para pôr no centro",
             && let Some(pp) = resp.interact_pointer_pos()
         {
             let g = to_grid(pp);
+            let others = |app: &Self, it: usize| -> Vec<(usize, [i32; 3])> {
+                app.selected_items().into_iter().filter(|&j| j != it).map(|j| (j, app.items[j].pos)).collect()
+            };
             if let Some(handle) = handle_at(pp)
                 && let Some(it) = sel_ok
             {
-                // dragging a gizmo handle
+                // dragging a gizmo handle: every selected item moves along
                 self.drag = Some(Drag {
                     item: it,
                     pos0: self.items[it].pos,
                     pointer0: g,
-                    before: self.items.clone(),
+                    before: self.snapshot(),
                     handle: Some(handle),
+                    others: others(self, it),
                 });
             } else if let Some(it) = item_at(&self.composite, g) {
-                self.sel = Some(it);
+                // dragging a selected item moves the whole selection; another one is picked first (Ctrl or Shift
+                // add it to the selection)
+                if !picked.contains(&it) {
+                    if mods.command || mods.shift {
+                        self.add_pick(Node::Item(it));
+                    } else {
+                        self.select_item(Some(it));
+                    }
+                }
                 self.drag = Some(Drag {
                     item: it,
                     pos0: self.items[it].pos,
                     pointer0: g,
-                    before: self.items.clone(),
+                    before: self.snapshot(),
                     handle: None,
+                    others: others(self, it),
                 });
             }
         }
@@ -2255,6 +2869,11 @@ Arraste para a tela, ou clique para pôr no centro",
                     let pos = scene::snap(pos, self.snap_of(&self.items[a.item]));
                     if pos != self.items[a.item].pos {
                         self.items[a.item].pos = pos;
+                        for (j, p0) in &a.others {
+                            if let Some(it) = self.items.get_mut(*j) {
+                                it.pos = [0, 1, 2].map(|k| p0[k] + pos[k] - a.pos0[k]);
+                            }
+                        }
                         self.dirty = true;
                     }
                 }
@@ -2263,10 +2882,8 @@ Arraste para a tela, ou clique para pôr no centro",
                 && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()))
             {
                 let a = self.drag.take().unwrap();
-                if self.items != a.before {
-                    self.undo.push(a.before);
-                    self.redo.clear();
-                    self.modified = true;
+                if self.items != a.before.items {
+                    self.push_undo(a.before);
                 }
             }
         }
@@ -2288,22 +2905,26 @@ Arraste para a tela, ou clique para pôr no centro",
                         pos: [pos[0], pos[1], pos[2].max(0.05)],
                         ..Default::default()
                     });
+                    self.selection.clear();
                     self.selected_light = Some(self.light.lights.len() - 1);
-                    self.sel = None;
                     self.placing_light = false;
                     self.focus_tab = Some(Tab::Light);
                     self.light_dirty = true;
                 }
             } else if let Some(l) = light_at(pp) {
+                self.selection.clear();
                 self.selected_light = Some(l);
-                self.sel = None;
                 self.focus_tab = Some(Tab::Light);
             } else if handle_at(pp).is_some() {
                 // click on the pivot: the selection stays
             } else {
-                self.sel = item_at(&self.composite, to_grid(pp));
-                if self.sel.is_some() {
-                    self.selected_light = None;
+                // Ctrl+click adds or takes out, Shift+click adds; a click on nothing (without them) selects nothing
+                match item_at(&self.composite, to_grid(pp)) {
+                    Some(i) if mods.command => self.toggle_pick(Node::Item(i)),
+                    Some(i) if mods.shift => self.add_pick(Node::Item(i)),
+                    Some(i) => self.select_item(Some(i)),
+                    None if mods.command || mods.shift => {}
+                    None => self.select(None),
                 }
             }
         }
@@ -2478,20 +3099,26 @@ Arraste para a tela, ou clique para pôr no centro",
             && !self.placing_light
             && let Some((p, si)) = self.lib.resolve(&self.items[s])
         {
-            let pk = &self.lib.packs[p];
-            let sp = &pk.sprites[si];
-            let (gx, gy, _, _) = scene::placement(pk, sp, self.items[s].pos);
-            let mut target = Rect::from_min_max(
-                screen([gx as f64, gy as f64]),
-                screen([(gx + sp.w as i32) as f64, (gy + sp.h as i32) as f64]),
-            );
+            let _ = (p, si);
+            let mut target = Rect::NOTHING;
             if let Some(g) = &gz {
                 target = target.union(g.bounds());
             }
-            // and the base on the floor (with the item up high, the posts and the height stay above the bar)
-            let cx = scene::world_bbox(pk, sp, self.items[s].pos);
-            for (a, b) in [(cx[0], cx[1]), (cx[3], cx[1]), (cx[3], cx[4]), (cx[0], cx[4])] {
-                target.extend_with(screen(light::project(&pk.camera, [a, b, 0.0])));
+            // every selected item, and its base on the floor (with an item up high, the posts and the height stay
+            // above the bar)
+            for &j in picked.iter().chain(std::iter::once(&s)) {
+                let Some((p, si)) = self.lib.resolve(&self.items[j]) else { continue };
+                let pk = &self.lib.packs[p];
+                let sp = &pk.sprites[si];
+                let (gx, gy, _, _) = scene::placement(pk, sp, self.items[j].pos);
+                target = target.union(Rect::from_min_max(
+                    screen([gx as f64, gy as f64]),
+                    screen([(gx + sp.w as i32) as f64, (gy + sp.h as i32) as f64]),
+                ));
+                let cx = scene::world_bbox(pk, sp, self.items[j].pos);
+                for (a, b) in [(cx[0], cx[1]), (cx[3], cx[1]), (cx[3], cx[4]), (cx[0], cx[4])] {
+                    target.extend_with(screen(light::project(&pk.camera, [a, b, 0.0])));
+                }
             }
             let target = target.intersect(rect);
             if target.is_positive() {
@@ -2550,16 +3177,19 @@ Arraste para a tela, ou clique para pôr no centro",
                     });
             }
         }
+        // a right-click on a selected item keeps the selection (the menu acts on all of it)
         if resp.secondary_clicked()
             && let Some(pp) = resp.interact_pointer_pos()
             && handle_at(pp).is_none()
         {
-            self.sel = item_at(&self.composite, to_grid(pp));
-            if self.sel.is_some() {
-                self.selected_light = None;
+            match item_at(&self.composite, to_grid(pp)) {
+                Some(i) if picked.contains(&i) => {}
+                hit => self.select_item(hit),
             }
         }
-        let has_selection = self.sel.is_some_and(|s| s < self.items.len());
+        let has_selection = !self.selected_items().is_empty();
+        let several = self.selection.len() > 1 || matches!(self.selection[..], [Node::Group(_)]);
+        let (mut group, mut hide) = (false, false);
         let rotates = self.can_rotate();
         let mut fit_view = false;
         let mut place_light = false;
@@ -2585,6 +3215,15 @@ Arraste para a tela, ou clique para pôr no centro",
                 if kit::menu_item(ui, MenuItem::new("Duplicar").icon(Icon::Copy).shortcut("Ctrl+D")).clicked() {
                     action = Some(Action::Duplicate);
                 }
+                if several
+                    && kit::menu_item(ui, MenuItem::new("Agrupar seleção").icon(Icon::Group).shortcut("Ctrl+G"))
+                        .clicked()
+                {
+                    group = true;
+                }
+                if kit::menu_item(ui, MenuItem::new("Esconder").icon(Icon::EyeOff).shortcut("H")).clicked() {
+                    hide = true;
+                }
                 kit::menu_separator(ui);
                 if kit::menu_item(
                     ui,
@@ -2605,6 +3244,12 @@ Arraste para a tela, ou clique para pôr no centro",
         });
         if let Some(a) = action {
             self.action(a);
+        }
+        if group {
+            self.group_selection();
+        }
+        if hide {
+            self.toggle_hidden_selection();
         }
         if fit_view {
             self.fit_view = true;
@@ -2646,7 +3291,7 @@ Arraste para a tela, ou clique para pôr no centro",
                 if released {
                     self.checkpoint();
                     self.items.push(it);
-                    self.sel = Some(self.items.len() - 1);
+                    self.select_item(Some(self.items.len() - 1));
                     self.fresh = None;
                 }
             } else if released {
@@ -2688,12 +3333,14 @@ Arraste para a tela, ou clique para pôr no centro",
         sa.show(ui, |ui| {
             ui.add_space(12.0);
             ui.spacing_mut().item_spacing.y = 10.0;
-            match self.sel.filter(|&s| s < self.items.len()) {
-                Some(s) => {
+            let one_item = matches!(self.selection[..], [Node::Item(_)]);
+            match self.sel() {
+                Some(s) if one_item => {
                     self.selection_card(ui, s);
                     self.settings_card(ui, s);
                 }
-                None => {
+                _ if !self.selection.is_empty() => self.multi_card(ui),
+                _ => {
                     Card::new().show(ui, |ui| {
                         kit::card_header(
                             ui,
@@ -2742,6 +3389,9 @@ Arraste para a tela, ou clique para pôr no centro",
                     ("Shift + arrastar", "muda a altura"),
                     ("Del", "remove"),
                     ("Ctrl+D", "duplica"),
+                    ("Ctrl + clique", "soma à seleção"),
+                    ("Ctrl+G", "agrupa a seleção"),
+                    ("H", "esconde ou mostra"),
                     ("1 – 7", "troca o mapa"),
                     ("L", "põe uma luz pontual"),
                     ("F", "enquadra a cena"),
@@ -3112,8 +3762,8 @@ Arraste para a tela, ou clique para pôr no centro",
                     })
                     .inner;
                 if r.clicked() {
+                    self.selection.clear();
                     self.selected_light = if active { None } else { Some(i) };
-                    self.sel = None;
                 }
                 if !active {
                     continue;
@@ -3452,248 +4102,29 @@ Arraste para a tela, ou clique para pôr no centro",
     }
 
     // ------------------------------------------------------------------ hierarchy
+    // The Hierarchy tab is in `hierarchy_panel.rs`.
 
-    /// Scene tree, as in Unity: Objects, Floor and wall, and Lights. Clicking selects, double-clicking frames the item,
-    /// the eye hides it (the item stays in the scene and in the file, but leaves the composition) and the right-click menu has the actions.
-    fn hierarchy(&mut self, ui: &mut Ui) {
-        let tk = t(ui);
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            ui.add(
-                Input::new(&mut self.hierarchy_filter)
-                    .placeholder("Filtrar")
-                    .icon(Icon::Search)
-                    .width(ui.available_width() - 4.0),
-            );
-        });
-        ui.add_space(6.0);
-        let filter_text = self.hierarchy_filter.trim().to_lowercase();
-        // groups: item indices by kind
-        let mut objects = Vec::new();
-        let mut backdrop = Vec::new();
-        for (i, it) in self.items.iter().enumerate() {
-            let name = short_name(&it.sprite).to_string();
-            if !filter_text.is_empty() && !name.to_lowercase().contains(&filter_text) {
-                continue;
-            }
-            match self.lib.sprite(it).map(|s| s.kind) {
-                Some(Kind::Backdrop) => backdrop.push((i, name)),
-                _ => objects.push((i, name)),
-            }
+    /// Where item `i` shows on the canvas: its visible pixel nearest to the middle of them (capture scripts click it).
+    fn item_on_screen(&self, i: usize) -> Option<Pos2> {
+        let v = self.view?;
+        let m = &self.composite;
+        let pts: Vec<(usize, usize)> =
+            (0..m.item.len()).filter(|&q| m.item[q] == i as i32).map(|q| (q % m.w, q / m.w)).collect();
+        if pts.is_empty() {
+            return None;
         }
-        objects.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-        backdrop.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-
-        let scroll_to = if self.sel != self.hierarchy_scroll { self.sel } else { None };
-        self.hierarchy_scroll = self.sel;
-        let mut action: Option<(usize, &'static str)> = None;
-        let mut light_sel: Option<usize> = None;
-        ScrollArea::vertical()
-            .id_salt("cena-hier")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for (title_text, list, open) in [
-                    ("Objetos", &objects, true),
-                    ("Piso e parede", &backdrop, false),
-                ] {
-                    let id = ui.make_persistent_id(("cena-hier-grupo", title_text));
-                    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open)
-                        .show_header(ui, |ui| {
-                            ui.label(text(title_text, 12.0, Weight::Semibold).color(tk.foreground));
-                            ui.label(
-                                text(format!("{}", list.len()), 11.0, Weight::Regular)
-                                    .color(tk.muted_foreground),
-                            );
-                        })
-                        .body(|ui| {
-                            for (i, name) in list.iter() {
-                                if let Some(a) = self.hierarchy_row(ui, &tk, *i, name, scroll_to == Some(*i)) {
-                                    action = Some((*i, a));
-                                }
-                            }
-                        });
-                }
-                let id = ui.make_persistent_id("cena-hier-luzes");
-                egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
-                    .show_header(ui, |ui| {
-                        ui.label(text("Luzes", 12.0, Weight::Semibold).color(tk.foreground));
-                        ui.label(
-                            text(format!("{}", self.light.lights.len()), 11.0, Weight::Regular)
-                                .color(tk.muted_foreground),
-                        );
-                    })
-                    .body(|ui| {
-                        if self.light.lights.is_empty() {
-                            ui.label(
-                                text("Nenhuma luz pontual (tecla L)", 12.0, Weight::Regular)
-                                    .color(tk.muted_foreground),
-                            );
-                        }
-                        for (l, light) in self.light.lights.iter().enumerate() {
-                            let marked = self.selected_light == Some(l);
-                            let (r, resp) =
-                                ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::click());
-                            let backdrop = if marked {
-                                tk.primary.gamma_multiply(0.18)
-                            } else if resp.hovered() {
-                                tk.accent
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            ui.painter().rect_filled(r, 4.0, backdrop);
-                            let c = light.color.srgb();
-                            ui.painter().circle_filled(
-                                egui::pos2(r.left() + 14.0, r.center().y),
-                                4.5,
-                                Color32::from_rgb(c[0], c[1], c[2]),
-                            );
-                            ui.painter().text(
-                                egui::pos2(r.left() + 26.0, r.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                format!("Luz {} · {}", l + 1, light.color.label()),
-                                egui::FontId::proportional(12.5),
-                                tk.foreground,
-                            );
-                            if resp.clicked() {
-                                light_sel = Some(l);
-                            }
-                        }
-                    });
-            });
-        if let Some(l) = light_sel {
-            self.selected_light = Some(l);
-            self.sel = None;
-            self.dirty = true;
-            self.focus_tab = Some(Tab::Light);
-        }
-        if let Some((i, a)) = action {
-            match a {
-                "select" => {
-                    self.sel = Some(i);
-                    self.selected_light = None;
-                    self.dirty = true;
-                }
-                "focus" => {
-                    self.sel = Some(i);
-                    self.focus_item(i);
-                }
-                "toggle_hidden" => {
-                    self.items[i].hidden = !self.items[i].hidden;
-                    if self.items[i].hidden && self.sel == Some(i) {
-                        self.sel = None;
-                    }
-                    self.checkpoint();
-                }
-                "duplicate" => {
-                    self.sel = Some(i);
-                    self.duplicate_selection();
-                }
-                "remove" => {
-                    self.sel = Some(i);
-                    self.remove_selection();
-                }
-                "to_floor" => {
-                    self.sel = Some(i);
-                    self.drop_selection();
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// One hierarchy row: eye, name and rotation badge. Returns the requested action.
-    fn hierarchy_row(
-        &self,
-        ui: &mut Ui,
-        tk: &kit::tokens::Tokens,
-        i: usize,
-        name: &str,
-        scroll_to: bool,
-    ) -> Option<&'static str> {
-        let it = &self.items[i];
-        let marked = self.sel == Some(i);
-        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::click());
-        let backdrop = if marked {
-            tk.primary.gamma_multiply(0.18)
-        } else if resp.hovered() {
-            tk.accent
-        } else {
-            Color32::TRANSPARENT
-        };
-        ui.painter().rect_filled(r, 4.0, backdrop);
-        if scroll_to {
-            resp.scroll_to_me(Some(Align::Center));
-        }
-        // eye
-        let eye = egui::Rect::from_center_size(egui::pos2(r.left() + 13.0, r.center().y), egui::vec2(18.0, 18.0));
-        let ro = ui.interact(eye, ui.scope_id().with(("eye", i)), Sense::click());
-        let eye_color = if it.hidden { tk.muted_foreground.gamma_multiply(0.6) } else { tk.muted_foreground };
-        kit::paint_icon(ui.painter(), eye.center(), if it.hidden { Icon::EyeOff } else { Icon::Eye }, 13.0, eye_color);
-        let color_name = if it.hidden {
-            tk.muted_foreground
-        } else if marked {
-            tk.foreground
-        } else {
-            tk.foreground.gamma_multiply(0.92)
-        };
-        ui.painter().text(
-            egui::pos2(r.left() + 28.0, r.center().y),
-            egui::Align2::LEFT_CENTER,
-            name,
-            egui::FontId::proportional(12.5),
-            color_name,
-        );
-        let mut suffix = Vec::new();
-        if let Some(s) = self.lib.sprite(it)
-            && s.frames.len() > 1
-        {
-            suffix.push("anim".to_string());
-        }
-        if let Some((_, g)) = it.sprite.split_once('@') {
-            suffix.push(format!("{g}°"));
-        }
-        if !suffix.is_empty() {
-            ui.painter().text(
-                egui::pos2(r.right() - 6.0, r.center().y),
-                egui::Align2::RIGHT_CENTER,
-                suffix.join(" · "),
-                egui::FontId::proportional(11.0),
-                tk.muted_foreground,
-            );
-        }
-        let mut out = None;
-        if ro.clicked() {
-            out = Some("toggle_hidden");
-        } else if resp.double_clicked() {
-            out = Some("focus");
-        } else if resp.clicked() {
-            out = Some("select");
-        }
-        resp.context_menu(|ui| {
-            if ui.button("Enquadrar").clicked() {
-                out = Some("focus");
-                ui.close();
-            }
-            if ui.button(if it.hidden { "Mostrar" } else { "Esconder" }).clicked() {
-                out = Some("toggle_hidden");
-                ui.close();
-            }
-            if ui.button("Pôr no chão").clicked() {
-                out = Some("to_floor");
-                ui.close();
-            }
-            if ui.button("Duplicar").clicked() {
-                out = Some("duplicate");
-                ui.close();
-            }
-            if ui.button("Remover").clicked() {
-                out = Some("remove");
-                ui.close();
-            }
-        });
-        out
+        let n = pts.len() as f64;
+        let cx = pts.iter().map(|p| p.0 as f64).sum::<f64>() / n;
+        let cy = pts.iter().map(|p| p.1 as f64).sum::<f64>() / n;
+        let &(x, y) = pts.iter().min_by(|a, b| {
+            let d = |p: &&(usize, usize)| (p.0 as f64 - cx).powi(2) + (p.1 as f64 - cy).powi(2);
+            d(a).total_cmp(&d(b))
+        })?;
+        let g = [x as f64 + 0.5 + m.gx0 as f64, y as f64 + 0.5 + m.gy0 as f64];
+        Some(pos2(
+            (((g[0] - v.center[0]) * v.zoom + v.c_phys[0]) / v.ppp) as f32,
+            (((g[1] - v.center[1]) * v.zoom + v.c_phys[1]) / v.ppp) as f32,
+        ))
     }
 
     /// Centers the view on the item (double-click in the hierarchy).
@@ -3773,6 +4204,8 @@ impl eframe::App for CenaApp {
                 if let Tick::Setup(i) = capture.tick(&ctx, &names) {
                     (steps[i].1)(self, &ctx);
                     if !self.script.is_empty() {
+                        // the step may have changed the layout: its input aims at what is drawn once it settled
+                        self.script.push_front(Scripted::Hold(0.2));
                         self.play(&Scripted::SETTLE);
                     }
                 }
@@ -3909,11 +4342,27 @@ impl eframe::App for CenaApp {
     }
 
     /// Capture mode only: plays the step's scripted input (see `Scripted`) as real egui events.
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if self.capture.is_none() || raw.viewport_id != egui::ViewportId::ROOT {
             return;
         }
-        let Some(&next) = self.script.front() else { return };
+        let Some(&next) = self.script.front() else {
+            self.script_progress = None;
+            return;
+        };
+        // an entry that waits for something never drawn (a row scrolled out of sight) would hold the capture forever
+        let time = raw.time.unwrap_or(0.0);
+        match self.script_progress {
+            Some((len, since)) if len == self.script.len() => {
+                if time - since > 5.0 {
+                    eprintln!("capture: scripted input stuck at {next:?}, dropped");
+                    self.script.pop_front();
+                    self.script_progress = None;
+                    return;
+                }
+            }
+            _ => self.script_progress = Some((self.script.len(), time)),
+        }
         let pos = self.script_pointer;
         let button = |pressed| egui::Event::PointerButton {
             pos,
@@ -3942,6 +4391,47 @@ impl eframe::App for CenaApp {
                 self.script_pointer = p;
                 raw.events.push(egui::Event::PointerMoved(p));
             }
+            Scripted::ToRow(n) => {
+                let Some(p) = self.hierarchy_rows.iter().find(|(m, _)| *m == n).map(|(_, r)| r.center()) else {
+                    return;
+                };
+                self.script_pointer = p;
+                raw.events.push(egui::Event::PointerMoved(p));
+            }
+            Scripted::ToEye(n) => {
+                let Some(r) = self.hierarchy_rows.iter().find(|(m, _)| *m == n).map(|(_, r)| *r) else {
+                    return;
+                };
+                let p = pos2(r.left() + 12.0, r.center().y);
+                self.script_pointer = p;
+                raw.events.push(egui::Event::PointerMoved(p));
+            }
+            Scripted::Type(text) => raw.events.push(egui::Event::Text(text.to_owned())),
+            Scripted::ToItem(i) => {
+                let Some(p) = self.item_on_screen(i) else { return };
+                self.script_pointer = p;
+                raw.events.push(egui::Event::PointerMoved(p));
+            }
+            Scripted::ClickWith(modifiers) => {
+                // held through this frame (the click reads them), let go on the next
+                raw.events.push(egui::Event::ModifiersChanged(modifiers));
+                for pressed in [true, false] {
+                    raw.events.push(egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers });
+                }
+                self.script.pop_front();
+                self.script.push_front(Scripted::Modifiers(Modifiers::NONE));
+                return;
+            }
+            Scripted::Key(key, modifiers) => {
+                raw.events.push(egui::Event::ModifiersChanged(modifiers));
+                for pressed in [true, false] {
+                    raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+                }
+                self.script.pop_front();
+                self.script.push_front(Scripted::Modifiers(Modifiers::NONE));
+                return;
+            }
+            Scripted::Modifiers(modifiers) => raw.events.push(egui::Event::ModifiersChanged(modifiers)),
             Scripted::Click => raw.events.extend([button(true), button(false)]),
             Scripted::Press => raw.events.push(button(true)),
             Scripted::Release => raw.events.push(button(false)),
@@ -3979,7 +4469,12 @@ impl eframe::App for CenaApp {
                 }
                 raw.events.push(egui::Event::ModifiersChanged(Modifiers::NONE));
             }
-            Scripted::Gone => raw.events.push(egui::Event::PointerGone),
+            // a drag still held stays under the pointer (the screenshot shows where it would land)
+            Scripted::Gone => {
+                if !ctx.input(|i| i.pointer.any_down()) {
+                    raw.events.push(egui::Event::PointerGone);
+                }
+            }
             Scripted::Hold(secs) => {
                 let time = raw.time.unwrap_or(0.0);
                 let until = *self.script_hold.get_or_insert(time + secs);
@@ -4138,11 +4633,8 @@ impl egui_stack::TabViewer for DockViewer<'_> {
         let app = &mut *self.app;
         ui.scope_builder(scope, |ui| match tab {
             Tab::Scene => app.screen(ui),
-            Tab::Library => {
-                Frame::new()
-                    .inner_margin(Margin { left: 12, right: 12, top: 0, bottom: 0 })
-                    .show(ui, |ui| app.library(ui));
-            }
+            // the library draws its own bars, edge to edge
+            Tab::Library => app.library(ui),
             Tab::Hierarchy => {
                 Frame::new()
                     .inner_margin(Margin { left: 8, right: 8, top: 0, bottom: 0 })
