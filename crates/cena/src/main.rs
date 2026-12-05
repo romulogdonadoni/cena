@@ -5,6 +5,7 @@ mod app;
 mod composite;
 mod docking;
 mod gizmo;
+mod grid;
 mod light;
 mod pack;
 mod par;

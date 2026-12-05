@@ -1,4 +1,4 @@
-//! Dockable tabs of Cena: Scene, Library, Hierarchy, Inspector and Light. Each tab can be dragged elsewhere,
+//! Dockable tabs of Cena: Scene, Library, Hierarchy, Inspector, Light and Tools. Each tab can be dragged elsewhere,
 //! resized by the dividers (as in Blender) and detached: dropped inside the window it becomes a floating
 //! window; dropped outside the main window it becomes its own OS window (as in Unity). Closing the detached
 //! window puts the tabs back where they were. Double-clicking a tab title maximizes it (it alone fills the main
@@ -16,15 +16,18 @@ pub enum Tab {
     Hierarchy,
     Inspector,
     Light,
+    /// Snap and grid settings.
+    Tools,
 }
 
 impl Tab {
-    pub const ALL_TABS: [Tab; 5] = [
+    pub const ALL_TABS: [Tab; 6] = [
         Tab::Scene,
         Tab::Library,
         Tab::Hierarchy,
         Tab::Inspector,
         Tab::Light,
+        Tab::Tools,
     ];
 
     pub fn title_text(self) -> &'static str {
@@ -34,6 +37,7 @@ impl Tab {
             Tab::Hierarchy => "Hierarquia",
             Tab::Inspector => "Inspetor",
             Tab::Light => "Luz",
+            Tab::Tools => "Ferramentas",
         }
     }
 }
@@ -41,14 +45,14 @@ impl Tab {
 /// The dock filling the main window (the other docks are the detached windows).
 pub const MAIN_DOCK: &str = "main";
 
-/// Library on the left, the scene view in the middle, Hierarchy at the top right and Inspector + Light below it.
+/// Library on the left, the scene view in the middle, Hierarchy at the top right and Inspector + Light + Tools below it.
 pub fn default_layout() -> Docked<Tab> {
     let mut space = DockSpace::new();
     space.add_dock(MAIN_DOCK, DockRules::default(), vec![Tab::Scene]);
     let tree = space.dock_mut(MAIN_DOCK).expect("main dock");
     let [center, _] = tree.split_left(NodeIndex::root(), 0.20, vec![Tab::Library]);
     let [_, right] = tree.split_right(center, 0.74, vec![Tab::Hierarchy]);
-    tree.split_below(right, 0.40, vec![Tab::Inspector, Tab::Light]);
+    tree.split_below(right, 0.40, vec![Tab::Inspector, Tab::Light, Tab::Tools]);
     Docked::new(Layout::single(MAIN_DOCK), space)
 }
 
@@ -99,10 +103,25 @@ pub fn in_main_dock(layout: &Docked<Tab>, tab: Tab) -> bool {
         .is_some_and(|path| space.dock_surface(MAIN_DOCK) == Some(path.surface))
 }
 
-/// The saved layout has the 5 tabs, each exactly once (a layout from an old version, or a broken one, falls back to the default).
-pub fn valid_layout(d: &Docked<Tab>) -> bool {
+/// Makes a saved layout fit this version: a tab added since it was saved joins the Inspector's group, behind the tab
+/// shown there. Returns `false` for a layout that cannot be used (a tab twice, or no Inspector to put a new tab next
+/// to): the caller falls back to the default layout.
+pub fn complete_layout(d: &mut Docked<Tab>) -> bool {
     let tabs: Vec<Tab> = d.space.state().iter_all_tabs().map(|(_, t)| *t).collect();
-    tabs.len() == Tab::ALL_TABS.len() && Tab::ALL_TABS.iter().all(|a| tabs.contains(a))
+    if (1..tabs.len()).any(|i| tabs[..i].contains(&tabs[i])) {
+        return false;
+    }
+    for tab in Tab::ALL_TABS.into_iter().filter(|t| !tabs.contains(t)) {
+        let state = d.space.state_mut();
+        let Some(path) = state.find_tab(&Tab::Inspector) else {
+            return false;
+        };
+        let Ok(leaf) = state.leaf_mut(path.node_path()) else {
+            return false;
+        };
+        leaf.tabs.push(tab);
+    }
+    true
 }
 
 /// The tab menu in Portuguese (right-clicking a tab offers "Destacar em janela").
@@ -170,6 +189,41 @@ mod tests {
         Maximized::toggle(&mut m, &d, Tab::Inspector);
         assert!(m.is_none());
         assert_eq!(saved(&d), before);
+    }
+
+    #[test]
+    fn a_layout_saved_before_the_tools_tab_gets_it_next_to_the_inspector() {
+        // the 0.1.x layout: Inspector + Light, with Light in front
+        let mut space = DockSpace::new();
+        space.add_dock(MAIN_DOCK, DockRules::default(), vec![Tab::Scene]);
+        let tree = space.dock_mut(MAIN_DOCK).unwrap();
+        let [center, _] = tree.split_left(NodeIndex::root(), 0.20, vec![Tab::Library]);
+        let [_, right] = tree.split_right(center, 0.74, vec![Tab::Hierarchy]);
+        tree.split_below(right, 0.40, vec![Tab::Inspector, Tab::Light]);
+        let mut d = Docked::new(Layout::single(MAIN_DOCK), space);
+        let st = d.space.state_mut();
+        let light = st.find_tab(&Tab::Light).unwrap();
+        let _ = st.set_active_tab(light);
+        assert!(complete_layout(&mut d));
+        let tabs: Vec<Tab> = d.space.state().iter_all_tabs().map(|(_, t)| *t).collect();
+        assert_eq!(tabs.len(), Tab::ALL_TABS.len());
+        let tools = d.space.state().find_tab(&Tab::Tools).unwrap();
+        assert_eq!(tools.node_path(), light.node_path(), "same group as the Inspector");
+        let leaf = d.space.state().leaf(light.node_path()).unwrap();
+        assert_eq!(leaf.tabs[leaf.active.0], Tab::Light, "the tab in front stays in front");
+        // a complete layout is left as it is
+        let before = saved(&d);
+        assert!(complete_layout(&mut d));
+        assert_eq!(saved(&d), before);
+    }
+
+    #[test]
+    fn a_layout_with_a_tab_twice_is_not_used() {
+        let mut d = default_layout();
+        let path = d.space.state().find_tab(&Tab::Scene).unwrap();
+        d.space.state_mut().leaf_mut(path.node_path()).unwrap().tabs.push(Tab::Library);
+        assert!(!complete_layout(&mut d));
+        assert!(complete_layout(&mut default_layout()));
     }
 
     #[test]

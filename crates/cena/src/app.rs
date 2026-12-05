@@ -179,6 +179,12 @@ pub struct CenaApp {
     animated: bool,
     /// Plays the animations (candle). When stopped, it stays on frame 0.
     animate: bool,
+    /// Moving an item snaps it to the grid (Tools tab): module pieces to their module, the rest to `snap_steps`.
+    snap: bool,
+    /// Snap of the items without a module, in grid steps (1 = the finest the grid has).
+    snap_steps: i32,
+    /// Floor grid over the whole room (off: it only shows around an item while it is dragged).
+    grid: bool,
     /// Animation time (seconds); screen capture pins the frame.
     #[serde(skip)]
     t_anim: Option<f64>,
@@ -208,6 +214,9 @@ pub struct CenaApp {
     script_pointer: Pos2,
     #[serde(skip)]
     script_hold: Option<f64>,
+    /// Which composite pixels show the floor (for the floor grid), and the composition they were found in.
+    #[serde(skip)]
+    floor_mask: Option<((u64, [i32; 4]), Vec<bool>)>,
     /// The last selection the hierarchy has already shown (selecting on the canvas scrolls the hierarchy to the item).
     #[serde(skip)]
     hierarchy_scroll: Option<usize>,
@@ -269,6 +278,9 @@ impl Default for CenaApp {
             anim_signature: Vec::new(),
             animated: false,
             animate: true,
+            snap: true,
+            snap_steps: 1,
+            grid: false,
             t_anim: None,
             docked: crate::docking::default_layout(),
             maximized: None,
@@ -279,6 +291,7 @@ impl Default for CenaApp {
             script: std::collections::VecDeque::new(),
             script_pointer: Pos2::ZERO,
             script_hold: None,
+            floor_mask: None,
             hierarchy_scroll: None,
         }
     }
@@ -297,6 +310,11 @@ enum Scripted {
     Click,
     /// Presses and releases the secondary button (opens a context menu).
     RightClick,
+    /// Presses or releases the primary button (a drag in between).
+    Press,
+    Release,
+    /// Moves the pointer by this many points.
+    MoveBy(egui::Vec2),
     /// Turns the wheel by this many points (negative scrolls down).
     Wheel(f32),
     /// Presses and releases Shift+Space.
@@ -361,6 +379,9 @@ fn capture_steps() -> Vec<CaptureStep> {
         app.pinned_drag = false;
         app.docked = crate::docking::default_layout();
         app.maximized = None;
+        app.snap = true;
+        app.snap_steps = 1;
+        app.grid = false;
         app.tab_titles.clear();
         app.tab_bodies.clear();
         app.t_anim = None;
@@ -706,6 +727,41 @@ fn capture_steps() -> Vec<CaptureStep> {
             room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
             a.play(&[Scripted::ToTitle(Tab::Hierarchy), Scripted::RightClick, Scripted::Hold(0.2)]);
         }),
+        // the Tools tab: snap every 4 steps and the floor grid, hidden where objects stand on the floor
+        ("light_tools_snap_grid", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            select(a, "R_Banquinho");
+            a.snap_steps = 4;
+            a.grid = true;
+            a.focus_tab = Some(Tab::Tools);
+        }),
+        // a real drag on the canvas with snap every 4 steps: the inspector shows x and y on multiples of 4
+        ("light_tools_drag_snapped", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            a.snap_steps = 4;
+            a.grid = true;
+            a.play(&[
+                Scripted::ToBody(Tab::Scene),
+                Scripted::Press,
+                Scripted::MoveBy(vec2(8.0, 0.0)),
+                Scripted::MoveBy(vec2(30.0, 12.0)),
+                Scripted::MoveBy(vec2(30.0, 12.0)),
+                Scripted::Hold(0.1),
+                Scripted::Release,
+                Scripted::Hold(0.1),
+                // the inspector scrolled to the item's x and y
+                Scripted::ToBody(Tab::Inspector),
+                Scripted::Wheel(2000.0),
+                Scripted::Hold(0.2),
+                Scripted::Wheel(-300.0),
+                Scripted::Hold(0.3),
+            ]);
+        }),
+        ("dark_tools_grid_cafeteria", |a, c| {
+            room(a, c, ThemeMode::Dark, "Cafeteria", MapKind::Final);
+            a.grid = true;
+            a.focus_tab = Some(Tab::Tools);
+        }),
         // a detached window stays over the maximized tab
         ("light_detached_over_maximized_scene", |a, c| {
             room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
@@ -771,8 +827,8 @@ impl CenaApp {
         } else {
             crate::update::Updater::start(&cc.egui_ctx)
         });
-        // a tab layout from an old version, or a broken one, falls back to the default
-        if !crate::docking::valid_layout(&app.docked) {
+        // a tab layout from an old version gets the tabs added since; a broken one falls back to the default
+        if !crate::docking::complete_layout(&mut app.docked) {
             app.docked = crate::docking::default_layout();
         }
         kit::install(
@@ -851,12 +907,91 @@ impl CenaApp {
         }
     }
 
+    /// Grid steps the item snaps to when moved (the Tools tab's snap settings).
+    fn snap_of(&self, it: &Item) -> i32 {
+        scene::snap_steps(scene::snap_step(&self.lib, it), self.snap, self.snap_steps)
+    }
+
+    /// Spacing of the floor grid, in grid steps: the snap value, or 2 steps (8.8 cm) while items snap step by step.
+    fn grid_steps(&self) -> i32 {
+        if self.snap && self.snap_steps > 1 { self.snap_steps } else { 2 }
+    }
+
+    /// The pack whose grid step and module the Tools tab and the floor grid use: the open one.
+    fn grid_pack(&self) -> Option<&crate::pack::Pack> {
+        self.lib.packs.get(self.open_pack).or(self.lib.packs.first())
+    }
+
+    /// Keeps the floor pixels of the composition (for the floor grid) in step with it.
+    fn update_floor_mask(&mut self) {
+        let m = &self.composite;
+        let key = (self.layout_version, [m.gx0, m.gy0, m.w as i32, m.h as i32]);
+        if self.floor_mask.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        self.floor_mask = self
+            .lib
+            .camera()
+            .map(|cam| (key, crate::grid::floor_mask(&self.lib, &self.effective_items, m, cam)));
+    }
+
+    /// The floor grid over the room (Tools tab): a line every `grid_steps()` (thinned out while closer than 6 points
+    /// on screen), the module lines stronger, each drawn only over the floor pixels it crosses.
+    fn paint_floor_grid(
+        &self,
+        painter: &egui::Painter,
+        tk: &kit::tokens::Tokens,
+        screen: &dyn Fn([f64; 2]) -> Pos2,
+    ) {
+        let (Some(cam), Some(pk), Some((_, mask))) = (self.lib.camera(), self.grid_pack(), &self.floor_mask) else {
+            return;
+        };
+        // the room's footprint: the bases of everything in it
+        let mut area: Option<[f64; 4]> = None;
+        for it in &self.effective_items {
+            if let Some((p, s)) = self.lib.resolve(it) {
+                let b = scene::world_bbox(&self.lib.packs[p], &self.lib.packs[p].sprites[s], it.pos);
+                area = Some(match area {
+                    None => [b[0], b[1], b[3], b[4]],
+                    Some(a) => [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[3]), a[3].max(b[4])],
+                });
+            }
+        }
+        let Some(area) = area else { return };
+        let to_px = |x: f64, y: f64| light::project(cam, [x, y, 0.0]);
+        let spacing = |n: i32| (screen(to_px(n as f64 * pk.step.h, 0.0)) - screen(to_px(0.0, 0.0))).length();
+        let mut n = self.grid_steps();
+        while n < 256 && spacing(n) < 6.0 {
+            n *= 2;
+        }
+        let h = n as f64 * pk.step.h;
+        let thin = Stroke::new(1.0, tk.primary.gamma_multiply(0.30));
+        let strong = Stroke::new(1.0, tk.primary.gamma_multiply(0.70));
+        let first = [(area[0] / h).floor() as i64, (area[1] / h).floor() as i64];
+        let last = [(area[2] / h).ceil() as i64, (area[3] / h).ceil() as i64];
+        for axis in 0..2 {
+            for k in first[axis]..=last[axis] {
+                let v = k as f64 * h;
+                let (a, b) = if axis == 0 {
+                    (to_px(v, area[1]), to_px(v, area[3]))
+                } else {
+                    (to_px(area[0], v), to_px(area[2], v))
+                };
+                let module = pk.module_steps > 1 && (k * n as i64) % pk.module_steps as i64 == 0;
+                let stroke = if module { strong } else { thin };
+                for (s, e) in crate::grid::floor_runs(mask, &self.composite, a, b) {
+                    painter.line_segment([screen(s), screen(e)], stroke);
+                }
+            }
+        }
+    }
+
     fn move_selection(&mut self, d: [i32; 3]) {
         if let Some(s) = self.sel.filter(|&s| s < self.items.len()) {
             self.checkpoint();
-            // a module piece moves one module per key press
-            let n = scene::snap_step(&self.lib, &self.items[s]);
-            let m = if n > 1 && d[2] == 0 { n / d[0].abs().max(d[1].abs()).max(1) } else { 1 };
+            // with snap, a key press moves one snap step (a module piece: one module); Shift's 16 steps stay 16
+            let n = self.snap_of(&self.items[s]);
+            let m = if n > 1 && d[2] == 0 { (n / d[0].abs().max(d[1].abs()).max(1)).max(1) } else { 1 };
             for k in 0..3 {
                 self.items[s].pos[k] += d[k] * m;
             }
@@ -975,7 +1110,8 @@ impl CenaApp {
         ];
         let st = scene::screen_steps(pk);
         let [a, b] = scene::floor_steps(&st, target[0] - c0[0], target[1] - c0[1]);
-        let n = if sp.module.is_empty() { 1 } else { pk.module_steps.max(1) };
+        let module = if sp.module.is_empty() { 1 } else { pk.module_steps.max(1) };
+        let n = scene::snap_steps(module, self.snap, self.snap_steps);
         Item::fresh(pk.name.clone(), sp.id.clone(), scene::snap([a, b, 0], n))
     }
 
@@ -1779,6 +1915,10 @@ Arraste para a tela, ou clique para pôr no centro",
             self.fit_view = false;
         }
 
+        if self.grid {
+            self.update_floor_mask();
+        }
+
         // zoom with the wheel, around the pointer
         if resp.hovered() {
             // the wheel arrives in smooth steps: accumulate until a whole zoom step
@@ -1996,7 +2136,7 @@ Arraste para a tela, ou clique para pôr no centro",
                         pos[0] += d_a;
                         pos[1] += db;
                     }
-                    let pos = scene::snap(pos, scene::snap_step(&self.lib, &self.items[a.item]));
+                    let pos = scene::snap(pos, self.snap_of(&self.items[a.item]));
                     if pos != self.items[a.item].pos {
                         self.items[a.item].pos = pos;
                         self.dirty = true;
@@ -2068,6 +2208,10 @@ Arraste para a tela, ou clique para pôr no centro",
                 Color32::WHITE,
             );
         }
+        // the floor grid (Tools tab), under the selection and the gizmo
+        if self.grid {
+            self.paint_floor_grid(&painter, &tk, &screen);
+        }
         // selection outline
         let dash = Stroke::new(2.0, tk.primary);
         for &(x, y, horizontal) in &self.outline {
@@ -2091,24 +2235,27 @@ Arraste para a tela, ou clique para pôr no centro",
             // the floor grid only shows while dragging (when idle, the gizmo stays clean)
             let dragging = self.drag.as_ref().is_some_and(|a| a.item == s);
             if dragging {
-                let h2 = 2.0 * pk.step.h;
+                let h2 = self.grid_steps() as f64 * pk.step.h;
                 let (x0, y0, x1, y1) = (cx[0] - 2.0 * h2, cx[1] - 2.0 * h2, cx[3] + 2.0 * h2, cx[4] + 2.0 * h2);
                 painter.add(Shape::convex_polygon(
                     vec![pt(x0, y0, 0.0), pt(x1, y0, 0.0), pt(x1, y1, 0.0), pt(x0, y1, 0.0)],
                     tk.primary.gamma_multiply(0.10),
                     Stroke::new(1.0, tk.primary.gamma_multiply(0.35)),
                 ));
-                // 2-step grid (8.8 cm)
-                let thin = Stroke::new(1.0, tk.primary.gamma_multiply(0.20));
-                let mut x = (x0 / h2).ceil() * h2;
-                while x < x1 - 1e-6 {
-                    painter.line_segment([pt(x, y0, 0.0), pt(x, y1, 0.0)], thin);
-                    x += h2;
-                }
-                let mut y = (y0 / h2).ceil() * h2;
-                while y < y1 - 1e-6 {
-                    painter.line_segment([pt(x0, y, 0.0), pt(x1, y, 0.0)], thin);
-                    y += h2;
+                // grid at the snap spacing (2 steps, 8.8 cm, while items snap step by step); with the floor grid on,
+                // that one already shows
+                if !self.grid {
+                    let thin = Stroke::new(1.0, tk.primary.gamma_multiply(0.20));
+                    let mut x = (x0 / h2).ceil() * h2;
+                    while x < x1 - 1e-6 {
+                        painter.line_segment([pt(x, y0, 0.0), pt(x, y1, 0.0)], thin);
+                        x += h2;
+                    }
+                    let mut y = (y0 / h2).ceil() * h2;
+                    while y < y1 - 1e-6 {
+                        painter.line_segment([pt(x0, y, 0.0), pt(x1, y, 0.0)], thin);
+                        y += h2;
+                    }
                 }
             }
             // the item's base on the floor and, if it is up high, the base at its height connected to the floor
@@ -2524,6 +2671,53 @@ Arraste para a tela, ou clique para pôr no centro",
                     });
                 }
             });
+        });
+    }
+
+    // ------------------------------------------------------------------ tools
+
+    /// The Tools tab: snap and the floor grid.
+    fn tools_panel(&mut self, ui: &mut Ui) {
+        let tk = t(ui);
+        let (step_cm, module) = match self.grid_pack() {
+            Some(pk) => (Some(pk.step.h * 100.0), (pk.module_steps > 1).then_some(pk.module_steps)),
+            None => (None, None),
+        };
+        let steps_text = |n: i32| {
+            let word = if n == 1 { "passo" } else { "passos" };
+            match step_cm {
+                Some(cm) => format!("{n} {word} · {} cm", format!("{:.1}", cm * n as f64).replace('.', ",")),
+                None => format!("{n} {word}"),
+            }
+        };
+        Card::new().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            kit::card_header(ui, "Snap", "Ao arrastar ou mover com as setas, a posição encaixa na grade.");
+            let description = match (self.snap, module) {
+                (true, Some(n)) => format!("Peças de módulo (piso, parede, porta) encaixam no módulo: {}", steps_text(n)),
+                (true, None) => "Os objetos encaixam no passo abaixo".to_owned(),
+                (false, _) => "Desligado, tudo anda de passo em passo, até as peças de módulo".to_owned(),
+            };
+            ui.add(Switch::new(&mut self.snap).label("Snap").description(description));
+            ui.add_enabled_ui(self.snap, |ui| {
+                info_row(ui, &tk, "Passo dos objetos", &steps_text(self.snap_steps));
+                let mut v = self.snap_steps as f32;
+                ui.add(Slider::new(&mut v, 1.0..=16.0).step(1.0).width(ui.available_width()));
+                self.snap_steps = (v.round() as i32).clamp(1, 16);
+            });
+        });
+        Card::new().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            kit::card_header(
+                ui,
+                "Grade",
+                "Linhas no chão da sala, no passo do snap; as do módulo, mais fortes.",
+            );
+            ui.add(
+                Switch::new(&mut self.grid)
+                    .label("Mostrar grade")
+                    .description("Desligada, ela só aparece em volta do objeto arrastado"),
+            );
         });
     }
 
@@ -3519,6 +3713,12 @@ impl eframe::App for CenaApp {
                 raw.events.push(egui::Event::PointerMoved(p));
             }
             Scripted::Click => raw.events.extend([button(true), button(false)]),
+            Scripted::Press => raw.events.push(button(true)),
+            Scripted::Release => raw.events.push(button(false)),
+            Scripted::MoveBy(d) => {
+                self.script_pointer += d;
+                raw.events.push(egui::Event::PointerMoved(self.script_pointer));
+            }
             Scripted::RightClick => {
                 for pressed in [true, false] {
                     raw.events.push(egui::Event::PointerButton {
@@ -3734,6 +3934,21 @@ impl egui_stack::TabViewer for DockViewer<'_> {
                                 ui.add_space(12.0);
                                 ui.spacing_mut().item_spacing.y = 10.0;
                                 app.light_panel(ui);
+                                ui.add_space(12.0);
+                            });
+                    });
+            }
+            Tab::Tools => {
+                Frame::new()
+                    .inner_margin(Margin { left: 12, right: 12, top: 0, bottom: 0 })
+                    .show(ui, |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("cena-tools")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add_space(12.0);
+                                ui.spacing_mut().item_spacing.y = 10.0;
+                                app.tools_panel(ui);
                                 ui.add_space(12.0);
                             });
                     });

@@ -215,6 +215,17 @@ pub fn snap_step(lib: &Library, it: &Item) -> i32 {
     }
 }
 
+/// Grid steps an item snaps to when it is moved, from the Tools tab's settings: with snap on, a module piece keeps to
+/// its module (`module` steps) and anything else to `value` steps; with snap off nothing snaps (1 step, the finest
+/// the grid has).
+pub fn snap_steps(module: i32, snap_on: bool, value: i32) -> i32 {
+    match (snap_on, module > 1) {
+        (false, _) => 1,
+        (true, true) => module,
+        (true, false) => value.max(1),
+    }
+}
+
 /// Snaps x and y to the nearest multiple of `n` (module anchors sit on multiples of the module).
 pub fn snap(pos: [i32; 3], n: i32) -> [i32; 3] {
     if n <= 1 {
@@ -560,6 +571,19 @@ pub fn save_png(
 mod tests {
     use super::*;
     use crate::light::{LightColor, Preset};
+
+    #[test]
+    fn snap_follows_the_tools_settings() {
+        // snap on: module pieces keep to their module, the rest to the chosen value
+        assert_eq!(snap_steps(16, true, 4), 16);
+        assert_eq!(snap_steps(1, true, 4), 4);
+        assert_eq!(snap_steps(1, true, 0), 1);
+        // snap off: nothing snaps
+        assert_eq!(snap_steps(16, false, 4), 1);
+        assert_eq!(snap_steps(1, false, 4), 1);
+        assert_eq!(snap([5, -3, 7], snap_steps(1, true, 4)), [4, -4, 7]);
+        assert_eq!(snap([5, -3, 7], snap_steps(1, false, 4)), [5, -3, 7]);
+    }
 
     /// A scene saved by the 0.0.x builds, with the keys from before the English rename.
     const LEGACY_SCENE: &str = r#"{
