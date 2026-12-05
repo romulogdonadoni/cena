@@ -8,7 +8,7 @@
 //! - **Components**: Button, Badge, Card, Input, Textarea, Field, Checkbox,
 //!   Switch, Radio, Select, DropdownMenu, Tabs, Slider, Table, Avatar, Alert,
 //!   Progress, Skeleton, Separator, Kbd, Tooltip, Dialog, AlertDialog, Sheet,
-//!   Toast, Sidebar, IconTile, Popover, Toolbar (ToolButton).
+//!   Toast, Sidebar, IconTile, Popover, Toolbar (ToolButton), TreeRow.
 //! - **Window**: custom title bar (dragging, maximize, window buttons and resize
 //!   edges) for windows without the system frame.
 //!
@@ -65,6 +65,7 @@ pub use components::toggle::{Checkbox, Switch, radio, radio_group};
 pub use components::toolbar::{
     TOOLBAR_HEIGHT, ToolButton, ToolButtonResponse, toolbar, toolbar_separator,
 };
+pub use components::tree::{TREE_INDENT, TREE_ROW_HEIGHT, TreeRow, TreeRowResponse};
 pub use components::window::{
     WINDOW_CONTROLS_WIDTH, is_maximized, window_controls, window_drag_area,
     window_fix_restored_size, window_resize_handles,

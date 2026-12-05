@@ -17,6 +17,7 @@ pub mod tabs;
 pub mod toast;
 pub mod toggle;
 pub mod toolbar;
+pub mod tree;
 pub mod window;
 
 use egui::{Rect, Stroke, StrokeKind, Ui};
