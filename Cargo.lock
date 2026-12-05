@@ -366,6 +366,7 @@ dependencies = [
  "kit",
  "log",
  "rfd",
+ "ron",
  "serde",
  "serde_json",
  "velopack",

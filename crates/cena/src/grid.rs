@@ -1,4 +1,4 @@
-//! The floor grid of the Tools tab. Its lines lie on the floor plane and only show where the floor itself shows:
+//! The floor grid of the Scene toolbar. Its lines lie on the floor plane and only show where the floor itself shows:
 //! objects and walls stand in front of them, as they would in front of lines painted on the floor.
 
 use crate::composite::Composite;

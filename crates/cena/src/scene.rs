@@ -215,7 +215,7 @@ pub fn snap_step(lib: &Library, it: &Item) -> i32 {
     }
 }
 
-/// Grid steps an item snaps to when it is moved, from the Tools tab's settings: with snap on, a module piece keeps to
+/// Grid steps an item snaps to when it is moved, from the Scene toolbar's snap settings: with snap on, a module piece keeps to
 /// its module (`module` steps) and anything else to `value` steps; with snap off nothing snaps (1 step, the finest
 /// the grid has).
 pub fn snap_steps(module: i32, snap_on: bool, value: i32) -> i32 {

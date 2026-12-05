@@ -1,4 +1,4 @@
-//! Dockable tabs of Cena: Scene, Library, Hierarchy, Inspector, Light and Tools. Each tab can be dragged elsewhere,
+//! Dockable tabs of Cena: Scene, Library, Hierarchy, Inspector and Light. Each tab can be dragged elsewhere,
 //! resized by the dividers (as in Blender) and detached: dropped inside the window it becomes a floating
 //! window; dropped outside the main window it becomes its own OS window (as in Unity). Closing the detached
 //! window puts the tabs back where they were. Double-clicking a tab title maximizes it (it alone fills the main
@@ -16,18 +16,19 @@ pub enum Tab {
     Hierarchy,
     Inspector,
     Light,
-    /// Snap and grid settings.
-    Tools,
+    /// The "Ferramentas" tab of 0.1.4 (snap and grid), replaced by the toolbar of the Scene tab. Kept only so the
+    /// layouts 0.1.4 saved still load: [`complete_layout`] takes it out of them.
+    #[serde(rename = "Tools")]
+    RetiredTools,
 }
 
 impl Tab {
-    pub const ALL_TABS: [Tab; 6] = [
+    pub const ALL_TABS: [Tab; 5] = [
         Tab::Scene,
         Tab::Library,
         Tab::Hierarchy,
         Tab::Inspector,
         Tab::Light,
-        Tab::Tools,
     ];
 
     pub fn title_text(self) -> &'static str {
@@ -37,7 +38,7 @@ impl Tab {
             Tab::Hierarchy => "Hierarquia",
             Tab::Inspector => "Inspetor",
             Tab::Light => "Luz",
-            Tab::Tools => "Ferramentas",
+            Tab::RetiredTools => "Ferramentas",
         }
     }
 }
@@ -45,14 +46,14 @@ impl Tab {
 /// The dock filling the main window (the other docks are the detached windows).
 pub const MAIN_DOCK: &str = "main";
 
-/// Library on the left, the scene view in the middle, Hierarchy at the top right and Inspector + Light + Tools below it.
+/// Library on the left, the scene view in the middle, Hierarchy at the top right and Inspector + Light below it.
 pub fn default_layout() -> Docked<Tab> {
     let mut space = DockSpace::new();
     space.add_dock(MAIN_DOCK, DockRules::default(), vec![Tab::Scene]);
     let tree = space.dock_mut(MAIN_DOCK).expect("main dock");
     let [center, _] = tree.split_left(NodeIndex::root(), 0.20, vec![Tab::Library]);
     let [_, right] = tree.split_right(center, 0.74, vec![Tab::Hierarchy]);
-    tree.split_below(right, 0.40, vec![Tab::Inspector, Tab::Light, Tab::Tools]);
+    tree.split_below(right, 0.40, vec![Tab::Inspector, Tab::Light]);
     Docked::new(Layout::single(MAIN_DOCK), space)
 }
 
@@ -103,10 +104,12 @@ pub fn in_main_dock(layout: &Docked<Tab>, tab: Tab) -> bool {
         .is_some_and(|path| space.dock_surface(MAIN_DOCK) == Some(path.surface))
 }
 
-/// Makes a saved layout fit this version: a tab added since it was saved joins the Inspector's group, behind the tab
-/// shown there. Returns `false` for a layout that cannot be used (a tab twice, or no Inspector to put a new tab next
-/// to): the caller falls back to the default layout.
+/// Makes a saved layout fit this version: a tab this version no longer has is taken out (the rest of the layout
+/// stays as the user left it), and a tab added since it was saved joins the Inspector's group, behind the tab shown
+/// there. Returns `false` for a layout that cannot be used (a tab twice, or no Inspector to put a new tab next to):
+/// the caller falls back to the default layout.
 pub fn complete_layout(d: &mut Docked<Tab>) -> bool {
+    drop_retired_tabs(d);
     let tabs: Vec<Tab> = d.space.state().iter_all_tabs().map(|(_, t)| *t).collect();
     if (1..tabs.len()).any(|i| tabs[..i].contains(&tabs[i])) {
         return false;
@@ -122,6 +125,34 @@ pub fn complete_layout(d: &mut Docked<Tab>) -> bool {
         leaf.tabs.push(tab);
     }
     true
+}
+
+/// Takes the tabs this version no longer has out of a saved layout. Their group closes if it is left empty, and so
+/// does a detached window.
+fn drop_retired_tabs(d: &mut Docked<Tab>) {
+    while let Some(path) = d.space.state().find_tab(&Tab::RetiredTools) {
+        if d.space.state_mut().remove_tab(path).is_none() {
+            break;
+        }
+        let space = &d.space;
+        let empty: Vec<String> = space
+            .dock_names()
+            .filter(|name| *name != MAIN_DOCK)
+            .filter(|name| {
+                space
+                    .dock_surface(name)
+                    .is_some_and(|s| !space.state().iter_all_tabs().any(|(p, _)| p.surface == s))
+            })
+            .map(str::to_owned)
+            .collect();
+        if !empty.is_empty() {
+            for name in empty {
+                d.space.remove_dock(&name);
+            }
+            // the window that showed the dock goes too
+            d.repair();
+        }
+    }
 }
 
 /// The tab menu in Portuguese (right-clicking a tab offers "Destacar em janela").
@@ -191,30 +222,69 @@ mod tests {
         assert_eq!(saved(&d), before);
     }
 
-    #[test]
-    fn a_layout_saved_before_the_tools_tab_gets_it_next_to_the_inspector() {
-        // the 0.1.x layout: Inspector + Light, with Light in front
+    /// The layout 0.1.4 saved by default: Inspector + Light + Tools below the Hierarchy.
+    fn layout_0_1_4() -> Docked<Tab> {
         let mut space = DockSpace::new();
         space.add_dock(MAIN_DOCK, DockRules::default(), vec![Tab::Scene]);
         let tree = space.dock_mut(MAIN_DOCK).unwrap();
         let [center, _] = tree.split_left(NodeIndex::root(), 0.20, vec![Tab::Library]);
         let [_, right] = tree.split_right(center, 0.74, vec![Tab::Hierarchy]);
-        tree.split_below(right, 0.40, vec![Tab::Inspector, Tab::Light]);
-        let mut d = Docked::new(Layout::single(MAIN_DOCK), space);
+        tree.split_below(right, 0.40, vec![Tab::Inspector, Tab::Light, Tab::RetiredTools]);
+        Docked::new(Layout::single(MAIN_DOCK), space)
+    }
+
+    fn tabs(d: &Docked<Tab>) -> Vec<Tab> {
+        d.space.state().iter_all_tabs().map(|(_, t)| *t).collect()
+    }
+
+    #[test]
+    fn a_layout_saved_by_0_1_4_loads_without_the_tools_tab() {
+        let mut d = layout_0_1_4();
+        // the Tools tab was in front when it was saved
         let st = d.space.state_mut();
-        let light = st.find_tab(&Tab::Light).unwrap();
-        let _ = st.set_active_tab(light);
+        let tools = st.find_tab(&Tab::RetiredTools).unwrap();
+        let _ = st.set_active_tab(tools);
+        // as 0.1.4 wrote it to disk (eframe saves the app state in RON), read back by this version
+        let stored = ron::ser::to_string(&d).expect("layout encodes");
+        assert!(stored.contains("Tools"), "0.1.4 saved the tab as `Tools`");
+        let mut d: Docked<Tab> = ron::from_str(&stored).expect("a 0.1.4 layout decodes");
         assert!(complete_layout(&mut d));
-        let tabs: Vec<Tab> = d.space.state().iter_all_tabs().map(|(_, t)| *t).collect();
-        assert_eq!(tabs.len(), Tab::ALL_TABS.len());
-        let tools = d.space.state().find_tab(&Tab::Tools).unwrap();
-        assert_eq!(tools.node_path(), light.node_path(), "same group as the Inspector");
+        let left = tabs(&d);
+        assert_eq!(left.len(), Tab::ALL_TABS.len());
+        assert!(Tab::ALL_TABS.iter().all(|t| left.contains(t)), "{left:?}");
+        // the Inspector's group keeps its place, and shows a tab that is there
+        let light = d.space.state().find_tab(&Tab::Light).unwrap();
+        let inspector = d.space.state().find_tab(&Tab::Inspector).unwrap();
+        assert_eq!(light.node_path(), inspector.node_path());
         let leaf = d.space.state().leaf(light.node_path()).unwrap();
-        assert_eq!(leaf.tabs[leaf.active.0], Tab::Light, "the tab in front stays in front");
-        // a complete layout is left as it is
+        assert_eq!(leaf.tabs[leaf.active.0], Tab::Light, "the Tools tab's neighbour comes to the front");
+        // everything else is the layout as saved: here, today's default with Light in front
+        let mut expected = default_layout();
+        let st = expected.space.state_mut();
+        let path = st.find_tab(&Tab::Light).unwrap();
+        let _ = st.set_active_tab(path);
+        assert_eq!(saved(&d), saved(&expected));
+        // a layout without it is left as it is
         let before = saved(&d);
         assert!(complete_layout(&mut d));
         assert_eq!(saved(&d), before);
+    }
+
+    #[test]
+    fn a_detached_tools_window_closes_and_the_rest_stays() {
+        let mut d = layout_0_1_4();
+        detach(&mut d, Tab::RetiredTools);
+        detach(&mut d, Tab::Light);
+        let stored = ron::ser::to_string(&d).expect("layout encodes");
+        let mut d: Docked<Tab> = ron::from_str(&stored).expect("layout decodes");
+        assert!(complete_layout(&mut d));
+        assert!(!tabs(&d).contains(&Tab::RetiredTools));
+        assert_eq!(tabs(&d).len(), Tab::ALL_TABS.len());
+        // the Light window is still detached; the Tools one is gone with its dock
+        assert!(!in_main_dock(&d, Tab::Light));
+        let docks: Vec<&str> = d.space.dock_names().collect();
+        assert_eq!(docks.len(), 2, "the main dock and the Light window: {docks:?}");
+        assert!(d.repair().is_empty(), "the layout already agrees with the docks");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 use kit::capture::{Capture, Tick};
 use kit::prelude::*;
-use kit::{ContextMenu, MenuItem, Popover, ThemeConfig, ThemeMode, Weight, text};
+use kit::{ContextMenu, MenuItem, Popover, ThemeConfig, ThemeMode, ToolButton, Weight, text};
 use serde::{Deserialize, Serialize};
 
 use crate::docking::{MAIN_DOCK, Maximized, Tab};
@@ -179,12 +179,22 @@ pub struct CenaApp {
     animated: bool,
     /// Plays the animations (candle). When stopped, it stays on frame 0.
     animate: bool,
-    /// Moving an item snaps it to the grid (Tools tab): module pieces to their module, the rest to `snap_steps`.
+    /// Moving an item snaps it to the grid (the Scene toolbar's snap): module pieces to their module, the rest to `snap_steps`.
     snap: bool,
     /// Snap of the items without a module, in grid steps (1 = the finest the grid has).
     snap_steps: i32,
     /// Floor grid over the whole room (off: it only shows around an item while it is dragged).
     grid: bool,
+    /// How strong the floor grid's lines are (1 = as drawn by default).
+    grid_opacity: f32,
+    /// The snap and grid settings below their toolbar buttons are showing.
+    #[serde(skip)]
+    snap_open: bool,
+    #[serde(skip)]
+    grid_open: bool,
+    /// Where each toolbar button was drawn on the last frame (capture scripts click them).
+    #[serde(skip)]
+    toolbar_rects: Vec<(ToolbarControl, Rect)>,
     /// Animation time (seconds); screen capture pins the frame.
     #[serde(skip)]
     t_anim: Option<f64>,
@@ -281,6 +291,10 @@ impl Default for CenaApp {
             snap: true,
             snap_steps: 1,
             grid: false,
+            grid_opacity: 1.0,
+            snap_open: false,
+            grid_open: false,
+            toolbar_rects: Vec::new(),
             t_anim: None,
             docked: crate::docking::default_layout(),
             maximized: None,
@@ -297,6 +311,19 @@ impl Default for CenaApp {
     }
 }
 
+/// The buttons of the Scene tab's toolbar (capture scripts click them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolbarControl {
+    Map,
+    Snap,
+    SnapSettings,
+    Grid,
+    GridSettings,
+    Light,
+    ObjectShadows,
+    Animation,
+}
+
 /// One frame of input played by a capture step (real pointer and key events, so a screen shows what the user's own
 /// clicks do).
 #[derive(Clone, Copy, Debug)]
@@ -305,6 +332,8 @@ enum Scripted {
     ToTitle(Tab),
     /// Moves the pointer to the middle of a main window tab's body.
     ToBody(Tab),
+    /// Moves the pointer to the middle of a button of the Scene tab's toolbar.
+    ToControl(ToolbarControl),
     /// Presses and releases the primary button. A hidden window paints about every 0.1 s, so each click takes one
     /// frame: two clicks on consecutive frames make a double-click well inside egui's 0.3 s.
     Click,
@@ -382,6 +411,12 @@ fn capture_steps() -> Vec<CaptureStep> {
         app.snap = true;
         app.snap_steps = 1;
         app.grid = false;
+        app.grid_opacity = 1.0;
+        app.snap_open = false;
+        app.grid_open = false;
+        app.object_shadows = true;
+        app.animate = true;
+        app.toolbar_rects.clear();
         app.tab_titles.clear();
         app.tab_bodies.clear();
         app.t_anim = None;
@@ -727,16 +762,85 @@ fn capture_steps() -> Vec<CaptureStep> {
             room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
             a.play(&[Scripted::ToTitle(Tab::Hierarchy), Scripted::RightClick, Scripted::Hold(0.2)]);
         }),
-        // the Tools tab: snap every 4 steps and the floor grid, hidden where objects stand on the floor
-        ("light_tools_snap_grid", |a, c| {
+        // the Scene tab's toolbar: the snap settings opened by a real click on their caret, over the floor grid
+        ("light_toolbar_snap_settings", |a, c| {
             room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
             select(a, "R_Banquinho");
             a.snap_steps = 4;
             a.grid = true;
-            a.focus_tab = Some(Tab::Tools);
+            a.play(&[Scripted::ToControl(ToolbarControl::SnapSettings), Scripted::Click, Scripted::Hold(0.3)]);
+        }),
+        ("dark_toolbar_snap_settings", |a, c| {
+            room(a, c, ThemeMode::Dark, "Banheiro", MapKind::Final);
+            a.snap_steps = 4;
+            a.play(&[Scripted::ToControl(ToolbarControl::SnapSettings), Scripted::Click, Scripted::Hold(0.3)]);
+        }),
+        ("light_toolbar_grid_settings", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            a.grid = true;
+            a.play(&[Scripted::ToControl(ToolbarControl::GridSettings), Scripted::Click, Scripted::Hold(0.3)]);
+        }),
+        ("dark_toolbar_grid_settings", |a, c| {
+            room(a, c, ThemeMode::Dark, "Cafeteria", MapKind::Final);
+            a.grid = true;
+            a.grid_opacity = 0.6;
+            a.play(&[Scripted::ToControl(ToolbarControl::GridSettings), Scripted::Click, Scripted::Hold(0.3)]);
+        }),
+        ("light_toolbar_map_menu", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            a.play(&[Scripted::ToControl(ToolbarControl::Map), Scripted::Click, Scripted::Hold(0.3)]);
+        }),
+        ("dark_toolbar_map_menu", |a, c| {
+            room(a, c, ThemeMode::Dark, "Cafeteria", MapKind::Normal);
+            a.play(&[Scripted::ToControl(ToolbarControl::Map), Scripted::Click, Scripted::Hold(0.3)]);
+        }),
+        ("light_toolbar_light_menu", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            a.play(&[Scripted::ToControl(ToolbarControl::Light), Scripted::Click, Scripted::Hold(0.3)]);
+        }),
+        // a preset chosen from that menu by real clicks (Noite, its fifth item), then the menu opened again
+        ("dark_toolbar_light_menu_night", |a, c| {
+            room(a, c, ThemeMode::Dark, "Cafeteria", MapKind::Final);
+            a.play(&[
+                Scripted::ToControl(ToolbarControl::Light),
+                Scripted::Click,
+                Scripted::Hold(0.3),
+                // from the button's middle: half the button, the gap and padding, the title and four items, half an item
+                Scripted::MoveBy(vec2(0.0, 12.0 + 4.0 + 4.0 + 32.0 + 4.0 * 32.0 + 16.0)),
+                Scripted::Click,
+                Scripted::Hold(0.3),
+                Scripted::ToControl(ToolbarControl::Light),
+                Scripted::Click,
+                Scripted::Hold(0.3),
+            ]);
+        }),
+        // every toggle flipped by a real click: snap off, grid on, object shadows off, animations stopped
+        ("light_toolbar_toggled", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            a.play(&[
+                Scripted::ToControl(ToolbarControl::Snap),
+                Scripted::Click,
+                Scripted::ToControl(ToolbarControl::Grid),
+                Scripted::Click,
+                Scripted::ToControl(ToolbarControl::ObjectShadows),
+                Scripted::Click,
+                Scripted::ToControl(ToolbarControl::Animation),
+                Scripted::Click,
+                Scripted::Hold(0.3),
+            ]);
+        }),
+        ("dark_toolbar_toggled", |a, c| {
+            room(a, c, ThemeMode::Dark, "Banheiro", MapKind::Final);
+            a.play(&[
+                Scripted::ToControl(ToolbarControl::Snap),
+                Scripted::Click,
+                Scripted::ToControl(ToolbarControl::Grid),
+                Scripted::Click,
+                Scripted::Hold(0.3),
+            ]);
         }),
         // a real drag on the canvas with snap every 4 steps: the inspector shows x and y on multiples of 4
-        ("light_tools_drag_snapped", |a, c| {
+        ("light_toolbar_drag_snapped", |a, c| {
             room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
             a.snap_steps = 4;
             a.grid = true;
@@ -749,18 +853,15 @@ fn capture_steps() -> Vec<CaptureStep> {
                 Scripted::Hold(0.1),
                 Scripted::Release,
                 Scripted::Hold(0.1),
-                // the inspector scrolled to the item's x and y
+                // the inspector at its top, where the item's x and y are
                 Scripted::ToBody(Tab::Inspector),
                 Scripted::Wheel(2000.0),
-                Scripted::Hold(0.2),
-                Scripted::Wheel(-300.0),
                 Scripted::Hold(0.3),
             ]);
         }),
-        ("dark_tools_grid_cafeteria", |a, c| {
+        ("dark_grid_cafeteria", |a, c| {
             room(a, c, ThemeMode::Dark, "Cafeteria", MapKind::Final);
             a.grid = true;
-            a.focus_tab = Some(Tab::Tools);
         }),
         // a detached window stays over the maximized tab
         ("light_detached_over_maximized_scene", |a, c| {
@@ -787,6 +888,18 @@ fn info_row(ui: &mut Ui, tk: &kit::tokens::Tokens, label_text: &str, value_text:
             ui.label(text(value_text, 12.0, Weight::Regular).color(tk.muted_foreground));
         });
     });
+}
+
+/// The toolbar's lighting button shows the preset in use.
+fn preset_icon(p: Preset) -> Icon {
+    match p {
+        Preset::Standard => Icon::Lightbulb,
+        Preset::Morning => Icon::Sunrise,
+        Preset::Noon => Icon::Sun,
+        Preset::LateAfternoon => Icon::Sunset,
+        Preset::Night => Icon::Moon,
+        Preset::Custom => Icon::SlidersHorizontal,
+    }
 }
 
 fn temperature(v: f32) -> &'static str {
@@ -907,7 +1020,7 @@ impl CenaApp {
         }
     }
 
-    /// Grid steps the item snaps to when moved (the Tools tab's snap settings).
+    /// Grid steps the item snaps to when moved (the Scene toolbar's snap settings).
     fn snap_of(&self, it: &Item) -> i32 {
         scene::snap_steps(scene::snap_step(&self.lib, it), self.snap, self.snap_steps)
     }
@@ -917,7 +1030,7 @@ impl CenaApp {
         if self.snap && self.snap_steps > 1 { self.snap_steps } else { 2 }
     }
 
-    /// The pack whose grid step and module the Tools tab and the floor grid use: the open one.
+    /// The pack whose grid step and module the snap settings and the floor grid use: the open one.
     fn grid_pack(&self) -> Option<&crate::pack::Pack> {
         self.lib.packs.get(self.open_pack).or(self.lib.packs.first())
     }
@@ -935,7 +1048,7 @@ impl CenaApp {
             .map(|cam| (key, crate::grid::floor_mask(&self.lib, &self.effective_items, m, cam)));
     }
 
-    /// The floor grid over the room (Tools tab): a line every `grid_steps()` (thinned out while closer than 6 points
+    /// The floor grid over the room (the Scene toolbar's grid): a line every `grid_steps()` (thinned out while closer than 6 points
     /// on screen), the module lines stronger, each drawn only over the floor pixels it crosses.
     fn paint_floor_grid(
         &self,
@@ -965,8 +1078,9 @@ impl CenaApp {
             n *= 2;
         }
         let h = n as f64 * pk.step.h;
-        let thin = Stroke::new(1.0, tk.primary.gamma_multiply(0.30));
-        let strong = Stroke::new(1.0, tk.primary.gamma_multiply(0.70));
+        let opacity = self.grid_opacity.clamp(0.1, 1.0);
+        let thin = Stroke::new(1.0, tk.primary.gamma_multiply(0.30 * opacity));
+        let strong = Stroke::new(1.0, tk.primary.gamma_multiply(0.70 * opacity));
         let first = [(area[0] / h).floor() as i64, (area[1] / h).floor() as i64];
         let last = [(area[2] / h).ceil() as i64, (area[3] / h).ceil() as i64];
         for axis in 0..2 {
@@ -1898,6 +2012,8 @@ Arraste para a tela, ou clique para pôr no centro",
     fn screen(&mut self, ui: &mut Ui) {
         let tk = t(ui);
         let ctx = ui.ctx().clone();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        self.scene_toolbar(ui);
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, tk.muted);
@@ -2208,7 +2324,7 @@ Arraste para a tela, ou clique para pôr no centro",
                 Color32::WHITE,
             );
         }
-        // the floor grid (Tools tab), under the selection and the gizmo
+        // the floor grid (Scene toolbar), under the selection and the gizmo
         if self.grid {
             self.paint_floor_grid(&painter, &tk, &screen);
         }
@@ -2572,39 +2688,6 @@ Arraste para a tela, ou clique para pôr no centro",
         sa.show(ui, |ui| {
             ui.add_space(12.0);
             ui.spacing_mut().item_spacing.y = 10.0;
-            Card::new().show(ui, |ui| {
-                kit::card_header(ui, "Mapa", self.map.description());
-                let mut map = self.map;
-                let opts: Vec<(MapKind, String)> = MapKind::ALL
-                    .iter()
-                    .enumerate()
-                    .map(|(i, m)| (*m, format!("{}  ·  {}", m.label(), i + 1)))
-                    .collect();
-                ui.add(
-                    Select::new("cena-mapa", &mut map)
-                        .options(opts)
-                        .icon(Icon::Layers)
-                        .width(ui.available_width()),
-                );
-                if map != self.map {
-                    self.map = map;
-                    self.image_dirty = true;
-                }
-                ui.add_space(4.0);
-                let mut so = self.object_shadows;
-                if ui
-                    .add(
-                        Switch::new(&mut so)
-                            .label("Sombra de objeto sobre objeto")
-                            .description("Usa o mapa de sombra de cada objeto"),
-                    )
-                    .changed()
-                {
-                    self.object_shadows = so;
-                    self.dirty = true;
-                }
-            });
-
             match self.sel.filter(|&s| s < self.items.len()) {
                 Some(s) => {
                     self.selection_card(ui, s);
@@ -2674,51 +2757,190 @@ Arraste para a tela, ou clique para pôr no centro",
         });
     }
 
-    // ------------------------------------------------------------------ tools
+    // ------------------------------------------------------------------ toolbar
 
-    /// The Tools tab: snap and the floor grid.
-    fn tools_panel(&mut self, ui: &mut Ui) {
-        let tk = t(ui);
-        let (step_cm, module) = match self.grid_pack() {
-            Some(pk) => (Some(pk.step.h * 100.0), (pk.module_steps > 1).then_some(pk.module_steps)),
-            None => (None, None),
-        };
-        let steps_text = |n: i32| {
-            let word = if n == 1 { "passo" } else { "passos" };
-            match step_cm {
-                Some(cm) => format!("{n} {word} · {} cm", format!("{:.1}", cm * n as f64).replace('.', ",")),
-                None => format!("{n} {word}"),
+    /// Grid steps as text, with their length in the open pack: "4 passos · 17,7 cm".
+    fn steps_text(&self, n: i32) -> String {
+        let word = if n == 1 { "passo" } else { "passos" };
+        match self.grid_pack() {
+            Some(pk) => {
+                let cm = format!("{:.1}", pk.step.h * 100.0 * n as f64).replace('.', ",");
+                format!("{n} {word} · {cm} cm")
             }
-        };
-        Card::new().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            kit::card_header(ui, "Snap", "Ao arrastar ou mover com as setas, a posição encaixa na grade.");
-            let description = match (self.snap, module) {
-                (true, Some(n)) => format!("Peças de módulo (piso, parede, porta) encaixam no módulo: {}", steps_text(n)),
-                (true, None) => "Os objetos encaixam no passo abaixo".to_owned(),
-                (false, _) => "Desligado, tudo anda de passo em passo, até as peças de módulo".to_owned(),
+            None => format!("{n} {word}"),
+        }
+    }
+
+    /// The bar at the top of the Scene tab, as in Unity's Scene view. On the left, the map on screen (Unity's draw
+    /// mode), snap and the floor grid, whose carets open their settings; on the right, the view's lighting preset,
+    /// object-on-object shadows and the animations.
+    fn scene_toolbar(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.toolbar_rects.clear();
+        kit::toolbar(ui, |ui| {
+            // the map on screen
+            let map = ToolButton::new(Icon::Layers).label(self.map.label()).menu().show(ui);
+            self.toolbar_rects.push((ToolbarControl::Map, map.rect));
+            let r = map.button.tooltip("Mapa na tela (teclas 1 a 7)");
+            DropdownMenu::new(&r).width(270.0).show(|ui| {
+                kit::menu_label(ui, "Mapa");
+                kit::menu_description(ui, self.map.description());
+                kit::menu_separator(ui);
+                for (i, m) in MapKind::ALL.into_iter().enumerate() {
+                    let item = MenuItem::new(m.label()).shortcut((i + 1).to_string()).checked(m == self.map);
+                    if kit::menu_item(ui, item).clicked() {
+                        self.map = m;
+                        self.image_dirty = true;
+                    }
+                }
+            });
+            kit::toolbar_separator(ui);
+
+            // snap: the button turns it on and off, the caret sets the step
+            let snap = ToolButton::new(Icon::Magnet).on(self.snap).split().open(self.snap_open).show(ui);
+            self.toolbar_rects.push((ToolbarControl::Snap, snap.button.rect));
+            let tip = if self.snap {
+                "Snap ligado: arrastar e as setas encaixam na grade"
+            } else {
+                "Snap desligado: tudo anda de passo em passo"
             };
-            ui.add(Switch::new(&mut self.snap).label("Snap").description(description));
-            ui.add_enabled_ui(self.snap, |ui| {
-                info_row(ui, &tk, "Passo dos objetos", &steps_text(self.snap_steps));
-                let mut v = self.snap_steps as f32;
-                ui.add(Slider::new(&mut v, 1.0..=16.0).step(1.0).width(ui.available_width()));
-                self.snap_steps = (v.round() as i32).clamp(1, 16);
+            if snap.button.tooltip(tip).clicked() {
+                self.snap = !self.snap;
+            }
+            if let Some(c) = snap.caret {
+                self.toolbar_rects.push((ToolbarControl::SnapSettings, c.rect));
+                if c.tooltip("Ajustes do snap").clicked() {
+                    self.snap_open = !self.snap_open;
+                }
+            }
+            let mut open = self.snap_open;
+            Popover::new("cena-snap", snap.rect)
+                .width(280.0)
+                .padding(12)
+                .show(&ctx, &mut open, |ui| self.snap_settings(ui));
+            self.snap_open = open;
+
+            // the floor grid
+            let grid = ToolButton::new(Icon::Grid3x3).on(self.grid).split().open(self.grid_open).show(ui);
+            self.toolbar_rects.push((ToolbarControl::Grid, grid.button.rect));
+            let tip = if self.grid { "Esconder a grade do chão" } else { "Mostrar a grade no chão" };
+            if grid.button.tooltip(tip).clicked() {
+                self.grid = !self.grid;
+            }
+            if let Some(c) = grid.caret {
+                self.toolbar_rects.push((ToolbarControl::GridSettings, c.rect));
+                if c.tooltip("Ajustes da grade").clicked() {
+                    self.grid_open = !self.grid_open;
+                }
+            }
+            let mut open = self.grid_open;
+            Popover::new("cena-grid", grid.rect)
+                .width(280.0)
+                .padding(12)
+                .show(&ctx, &mut open, |ui| self.grid_settings(ui));
+            self.grid_open = open;
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // right to left: the animations at the end, after the lighting group
+                let anim = ToolButton::new(Icon::Play).on(self.animate).show(ui);
+                self.toolbar_rects.push((ToolbarControl::Animation, anim.rect));
+                let tip = match (self.animated, self.animate) {
+                    (false, _) => "Animações: nenhum objeto animado nesta cena",
+                    (true, true) => "Animações tocando. Clique para parar",
+                    (true, false) => "Animações paradas no primeiro quadro. Clique para tocar",
+                };
+                if anim.button.tooltip(tip).clicked() {
+                    self.animate = !self.animate;
+                }
+                kit::toolbar_separator(ui);
+
+                let shadows = ToolButton::new(Icon::Blend).on(self.object_shadows).show(ui);
+                self.toolbar_rects.push((ToolbarControl::ObjectShadows, shadows.rect));
+                if shadows
+                    .button
+                    .tooltip("Sombra de objeto sobre objeto (o mapa de sombra de cada objeto)")
+                    .clicked()
+                {
+                    self.object_shadows = !self.object_shadows;
+                    self.dirty = true;
+                }
+
+                let light = ToolButton::new(preset_icon(self.light.preset)).menu().show(ui);
+                self.toolbar_rects.push((ToolbarControl::Light, light.rect));
+                let r = light.button.tooltip(format!("Iluminação: {}", self.light.preset.label()));
+                DropdownMenu::new(&r).align_end().width(240.0).show(|ui| {
+                    kit::menu_label(ui, "Iluminação");
+                    let current = self.light.preset;
+                    // "Personalizada" only shows while it is the one in use (touching a setting of the Light tab)
+                    for p in Preset::ALL.into_iter().filter(|p| *p != Preset::Custom || current == Preset::Custom) {
+                        let item = MenuItem::new(p.label()).icon(preset_icon(p)).checked(p == current);
+                        if kit::menu_item(ui, item).clicked() && p != Preset::Custom && p != current {
+                            self.light.apply(p);
+                            self.light_dirty = true;
+                        }
+                    }
+                    kit::menu_separator(ui);
+                    kit::menu_description(ui, "Direção, intensidade e luzes pontuais na aba Luz.");
+                });
             });
         });
-        Card::new().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            kit::card_header(
-                ui,
-                "Grade",
-                "Linhas no chão da sala, no passo do snap; as do módulo, mais fortes.",
+    }
+
+    /// The settings under the snap button's caret.
+    fn snap_settings(&mut self, ui: &mut Ui) {
+        let tk = t(ui);
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.label(text("Snap", 14.0, Weight::Semibold).color(tk.foreground));
+        ui.label(
+            text("Ao arrastar ou mover com as setas, a posição encaixa na grade.", 12.0, Weight::Regular)
+                .color(tk.muted_foreground),
+        );
+        ui.add_space(4.0);
+        info_row(ui, &tk, "Passo dos objetos", &self.steps_text(self.snap_steps));
+        let mut v = self.snap_steps as f32;
+        ui.add(Slider::new(&mut v, 1.0..=16.0).step(1.0).width(ui.available_width()));
+        self.snap_steps = (v.round() as i32).clamp(1, 16);
+        let module = self.grid_pack().filter(|pk| pk.module_steps > 1).map(|pk| pk.module_steps);
+        let note = match (self.snap, module) {
+            (false, _) => "Desligado: tudo anda de passo em passo, até as peças de módulo.".to_owned(),
+            (true, Some(n)) => {
+                format!("Peças de módulo (piso, parede, porta) encaixam no módulo: {}.", self.steps_text(n))
+            }
+            (true, None) => "Esta biblioteca não tem peças de módulo.".to_owned(),
+        };
+        ui.add_space(2.0);
+        ui.label(text(note, 12.0, Weight::Regular).color(tk.muted_foreground));
+    }
+
+    /// The settings under the grid button's caret.
+    fn grid_settings(&mut self, ui: &mut Ui) {
+        let tk = t(ui);
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.label(text("Grade", 14.0, Weight::Semibold).color(tk.foreground));
+        let mut about = format!("Linhas no chão a cada {}", self.steps_text(self.grid_steps()));
+        if self.snap && self.snap_steps > 1 {
+            about.push_str(", o passo do snap");
+        }
+        about.push('.');
+        if self.grid_pack().is_some_and(|pk| pk.module_steps > 1) {
+            about.push_str(" As do módulo, mais fortes.");
+        }
+        ui.label(text(about, 12.0, Weight::Regular).color(tk.muted_foreground));
+        ui.add_space(4.0);
+        info_row(ui, &tk, "Opacidade", &format!("{:.0}%", self.grid_opacity * 100.0));
+        ui.add(
+            Slider::new(&mut self.grid_opacity, 0.2..=1.0)
+                .step(0.05)
+                .width(ui.available_width()),
+        );
+        if !self.grid {
+            ui.add_space(2.0);
+            ui.label(
+                text("Desligada, ela só aparece em volta do objeto arrastado.", 12.0, Weight::Regular)
+                    .color(tk.muted_foreground),
             );
-            ui.add(
-                Switch::new(&mut self.grid)
-                    .label("Mostrar grade")
-                    .description("Desligada, ela só aparece em volta do objeto arrastado"),
-            );
-        });
+        }
     }
 
     // ------------------------------------------------------------------ lighting
@@ -3712,6 +3934,14 @@ impl eframe::App for CenaApp {
                 self.script_pointer = p;
                 raw.events.push(egui::Event::PointerMoved(p));
             }
+            Scripted::ToControl(control) => {
+                let Some(p) = self.toolbar_rects.iter().find(|(c, _)| *c == control).map(|(_, r)| r.center())
+                else {
+                    return;
+                };
+                self.script_pointer = p;
+                raw.events.push(egui::Event::PointerMoved(p));
+            }
             Scripted::Click => raw.events.extend([button(true), button(false)]),
             Scripted::Press => raw.events.push(button(true)),
             Scripted::Release => raw.events.push(button(false)),
@@ -3938,21 +4168,8 @@ impl egui_stack::TabViewer for DockViewer<'_> {
                             });
                     });
             }
-            Tab::Tools => {
-                Frame::new()
-                    .inner_margin(Margin { left: 12, right: 12, top: 0, bottom: 0 })
-                    .show(ui, |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("cena-tools")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.add_space(12.0);
-                                ui.spacing_mut().item_spacing.y = 10.0;
-                                app.tools_panel(ui);
-                                ui.add_space(12.0);
-                            });
-                    });
-            }
+            // gone from every layout once loaded (`complete_layout`)
+            Tab::RetiredTools => {}
         });
     }
 

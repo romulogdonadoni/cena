@@ -25,6 +25,10 @@ downloads new versions in the background and installs them when you restart it.
   axis arrows, plane handles and a free-move centre; height with Shift; floor/wall module
   pieces snap module by module; 4 rotations per object (each one rendered, not mirrored);
   undo, duplicate, delete, hide.
+- **Scene toolbar** at the top of the Cena tab, as in Unity's Scene view: the map on screen,
+  snap on/off with its step (1 to 16 grid steps, module pieces keep to their module), the floor
+  grid on/off with its opacity, the lighting preset, object-on-object shadows and playing or
+  stopping the animations.
 - **Docking panels** (Cena, Biblioteca, Hierarquia, Inspetor, Luz): resize the splits, move
   tabs around, float a tab inside the window or drop it outside to get a native window.
   Double-click a tab's title (or Shift+Space over it) to maximize it, as in Unity; do it again
