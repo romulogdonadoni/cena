@@ -288,6 +288,8 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let capture = std::env::var_os("CENA_CAPTURE").is_some();
+    let capture_store = capture
+        .then(|| std::env::temp_dir().join(format!("cena-capture-{}.ron", std::process::id())));
     if !capture {
         // A version downloaded by the last run installs now (restarting with these args).
         update::apply_downloaded(&args);
@@ -304,6 +306,9 @@ fn main() -> eframe::Result {
             .with_icon(window_icon()),
         // Capture mode switches screens and themes by itself: don't store its geometry.
         persist_window: !capture,
+        // ...and it keeps a throwaway store of its own: it neither starts from the user's saved UI state (scroll
+        // positions, open sections) nor writes over it.
+        persistence_path: capture_store.clone(),
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -311,6 +316,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(app::CenaApp::new(cc)))),
     );
+    if let Some(store) = capture_store {
+        let _ = std::fs::remove_file(store);
+    }
     // "Restart to update" closed the window: install and start the new version.
     update::finish();
     result

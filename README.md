@@ -27,6 +27,8 @@ downloads new versions in the background and installs them when you restart it.
   undo, duplicate, delete, hide.
 - **Docking panels** (Cena, Biblioteca, Hierarquia, Inspetor, Luz): resize the splits, move
   tabs around, float a tab inside the window or drop it outside to get a native window.
+  Double-click a tab's title (or Shift+Space over it) to maximize it, as in Unity; do it again
+  to bring the layout back exactly as it was.
 - **Hierarchy** with objects, floor/wall pieces and lights; filter, hide, frame, context menu.
 - **Live lighting** from the normal maps that stays inside each material's palette: presets
   (standard, morning, noon, late afternoon, night), sun direction/height/intensity/color,
@@ -85,7 +87,9 @@ cargo run --release -p cena
 the Geist font, under the SIL Open Font License in `crates/kit/assets/fonts`).
 
 Capture mode, for visual review: `CENA_LIBRARY=<library dir> CENA_CAPTURE=<out dir>` walks
-through a list of screens, saves one image per screen and exits.
+through a list of screens, saves one image per screen and exits. Some screens play real
+pointer and key input (a double-click on a tab title, for instance). It keeps its own throwaway
+settings, so it never reads or writes the user's saved session.
 
 ## Release
 

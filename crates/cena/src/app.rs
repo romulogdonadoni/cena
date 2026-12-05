@@ -14,7 +14,7 @@ use kit::prelude::*;
 use kit::{ContextMenu, MenuItem, Popover, ThemeConfig, ThemeMode, Weight, text};
 use serde::{Deserialize, Serialize};
 
-use crate::docking::Tab;
+use crate::docking::{MAIN_DOCK, Maximized, Tab};
 use crate::scene::{self, Library, Item, MapKind};
 use crate::gizmo::{self, Handle, Gizmo};
 use crate::light::{self, LightColor, Lighting, LitImage, PointLight, Preset};
@@ -185,6 +185,29 @@ pub struct CenaApp {
     /// Dockable tabs (Scene, Library, Hierarchy, Inspector, Light).
     #[serde(default = "crate::docking::default_layout")]
     docked: egui_stack::Docked<crate::docking::Tab>,
+    /// Tab filling the main window's whole dock area (double-click on its title, as in Unity); the layout is
+    /// untouched and comes back as it was. Not saved: a restart opens the normal layout.
+    #[serde(skip)]
+    maximized: Option<Maximized>,
+    /// Maximize or restore, asked during this frame (tab title double-click, its menu, Shift+Space).
+    #[serde(skip)]
+    maximize_request: Option<Tab>,
+    /// The main window tab under the pointer on the last frame (Shift+Space maximizes it).
+    #[serde(skip)]
+    hovered_tab: Option<Tab>,
+    /// Where each main window tab's title and body were drawn on the last frame (capture scripts click them).
+    #[serde(skip)]
+    tab_titles: Vec<(Tab, Rect)>,
+    #[serde(skip)]
+    tab_bodies: Vec<(Tab, Rect)>,
+    /// Pointer and key input a capture step plays, one entry per frame (see `raw_input_hook`).
+    #[serde(skip)]
+    script: std::collections::VecDeque<Scripted>,
+    /// Scripted pointer position, and when the current `Scripted::Hold` ends.
+    #[serde(skip)]
+    script_pointer: Pos2,
+    #[serde(skip)]
+    script_hold: Option<f64>,
     /// The last selection the hierarchy has already shown (selecting on the canvas scrolls the hierarchy to the item).
     #[serde(skip)]
     hierarchy_scroll: Option<usize>,
@@ -248,13 +271,82 @@ impl Default for CenaApp {
             animate: true,
             t_anim: None,
             docked: crate::docking::default_layout(),
+            maximized: None,
+            maximize_request: None,
+            hovered_tab: None,
+            tab_titles: Vec::new(),
+            tab_bodies: Vec::new(),
+            script: std::collections::VecDeque::new(),
+            script_pointer: Pos2::ZERO,
+            script_hold: None,
             hierarchy_scroll: None,
         }
     }
 }
 
+/// One frame of input played by a capture step (real pointer and key events, so a screen shows what the user's own
+/// clicks do).
+#[derive(Clone, Copy, Debug)]
+enum Scripted {
+    /// Moves the pointer to the middle of a main window tab's title (waits until it has been drawn).
+    ToTitle(Tab),
+    /// Moves the pointer to the middle of a main window tab's body.
+    ToBody(Tab),
+    /// Presses and releases the primary button. A hidden window paints about every 0.1 s, so each click takes one
+    /// frame: two clicks on consecutive frames make a double-click well inside egui's 0.3 s.
+    Click,
+    /// Presses and releases the secondary button (opens a context menu).
+    RightClick,
+    /// Turns the wheel by this many points (negative scrolls down).
+    Wheel(f32),
+    /// Presses and releases Shift+Space.
+    ShiftSpace,
+    /// The pointer leaves the window (no hover left on the screenshot).
+    Gone,
+    /// Waits this many seconds (lets hover fades and repaints settle before the screenshot).
+    Hold(f64),
+}
+
+impl Scripted {
+    fn double_click_title(tab: Tab) -> [Scripted; 4] {
+        use Scripted::*;
+        [ToTitle(tab), Click, Click, Hold(0.1)]
+    }
+
+    /// The pointer leaves and the screen settles: the capture waits for this before its screenshot.
+    const SETTLE: [Scripted; 2] = [Scripted::Gone, Scripted::Hold(0.5)];
+}
+
 /// Screens walked through with `CENA_CAPTURE=<folder>` (the library comes from `CENA_LIBRARY`).
 type CaptureStep = (&'static str, fn(&mut CenaApp, &egui::Context));
+
+/// With `CENA_SHOT_SCENE=<file.cena.json>` the capture is a single screen, `01_scene.bmp`: that scene in the dark
+/// theme and the default layout, with the object `CENA_SHOT_SELECT=<sprite>` selected if given.
+fn shot_scene_steps() -> Option<Vec<CaptureStep>> {
+    fn shot_scene(app: &mut CenaApp, ctx: &egui::Context) {
+        app.theme = ThemeMode::Dark;
+        ctx.set_theme(ThemeMode::Dark.preference());
+        if let Some(path) = std::env::var_os("CENA_SHOT_SCENE")
+            && let Ok(file) = scene::open_file(std::path::Path::new(&path))
+        {
+            app.name = file.name;
+            app.items = file.items;
+            app.light = file.lighting.unwrap_or_default();
+            app.light_dirty = true;
+            if let Some(p) = app.items.first().and_then(|i| app.lib.pack(&i.pack)) {
+                app.open_pack = p;
+            }
+        }
+        app.sel = std::env::var("CENA_SHOT_SELECT")
+            .ok()
+            .and_then(|sprite| app.items.iter().position(|i| i.sprite == sprite));
+        app.docked = crate::docking::default_layout();
+        app.maximized = None;
+        app.dirty = true;
+        app.fit_view = true;
+    }
+    std::env::var_os("CENA_SHOT_SCENE").map(|_| vec![("scene", shot_scene as fn(&mut CenaApp, &egui::Context))])
+}
 
 fn capture_steps() -> Vec<CaptureStep> {
     fn room(app: &mut CenaApp, ctx: &egui::Context, mode: ThemeMode, pack: &str, map: MapKind) {
@@ -268,6 +360,9 @@ fn capture_steps() -> Vec<CaptureStep> {
         app.drag = None;
         app.pinned_drag = false;
         app.docked = crate::docking::default_layout();
+        app.maximized = None;
+        app.tab_titles.clear();
+        app.tab_bodies.clear();
         app.t_anim = None;
         app.light = Lighting::default();
         app.light_dirty = true;
@@ -557,6 +652,74 @@ fn capture_steps() -> Vec<CaptureStep> {
             }
             a.dirty = true;
         }),
+        // Maximizing a tab with a real double-click on its title (input played through `raw_input_hook`), and
+        // restoring it: "light_scene_restored" must match "light_layout_normal" pixel for pixel.
+        ("light_layout_normal", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            select(a, "R_Vaso");
+        }),
+        ("light_scene_maximized", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            select(a, "R_Vaso");
+            a.play(&Scripted::double_click_title(Tab::Scene));
+        }),
+        ("light_scene_restored", |a, _| {
+            a.play(&Scripted::double_click_title(Tab::Scene));
+        }),
+        // the maximized canvas still edits: a click in the middle selects what is there, and the restored layout
+        // shows that selection in the hierarchy and the inspector
+        ("light_scene_maximized_click_selects", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            a.play(&Scripted::double_click_title(Tab::Scene));
+            a.play(&[
+                Scripted::ToBody(Tab::Scene),
+                Scripted::Click,
+                Scripted::Hold(0.1),
+            ]);
+        }),
+        ("light_scene_restored_with_selection", |a, _| {
+            a.play(&Scripted::double_click_title(Tab::Scene));
+        }),
+        // the library maximized: the sprite grid fills the width
+        ("dark_library_maximized", |a, c| {
+            room(a, c, ThemeMode::Dark, "Cafeteria", MapKind::Final);
+            a.play(&Scripted::double_click_title(Tab::Library));
+        }),
+        // Shift+Space over a tab maximizes it, as in Unity; the wheel still scrolls it, and the restored tab keeps
+        // that scroll (the tab's widgets keep their ids wherever it is drawn)
+        ("dark_hierarchy_maximized_shift_space", |a, c| {
+            room(a, c, ThemeMode::Dark, "Cafeteria", MapKind::Final);
+            a.play(&[
+                Scripted::ToBody(Tab::Hierarchy),
+                Scripted::ShiftSpace,
+                Scripted::Hold(0.1),
+                Scripted::ToBody(Tab::Hierarchy),
+                Scripted::Wheel(-300.0),
+                Scripted::Hold(0.3),
+            ]);
+        }),
+        ("dark_hierarchy_restored_shift_space", |a, _| {
+            a.play(&[Scripted::ToBody(Tab::Hierarchy), Scripted::ShiftSpace, Scripted::Hold(0.1)]);
+        }),
+        // the tab menu offers the same toggle
+        ("light_tab_menu_maximize", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            a.play(&[Scripted::ToTitle(Tab::Hierarchy), Scripted::RightClick, Scripted::Hold(0.2)]);
+        }),
+        // a detached window stays over the maximized tab
+        ("light_detached_over_maximized_scene", |a, c| {
+            room(a, c, ThemeMode::Light, "Banheiro", MapKind::Final);
+            let st = a.docked.space.state_mut();
+            if let Some(path) = st.find_tab(&Tab::Light) {
+                let r = egui::Rect::from_min_size(egui::pos2(700.0, 180.0), egui::vec2(300.0, 420.0));
+                #[allow(deprecated)]
+                let _ = a
+                    .docked
+                    .space
+                    .float_out(path, r, |t| egui::Id::new(("cena-aba", *t)));
+            }
+            a.play(&Scripted::double_click_title(Tab::Scene));
+        }),
     ]
 }
 
@@ -650,6 +813,11 @@ impl CenaApp {
             self.open_pack = 0;
         }
         self.dirty = true;
+    }
+
+    /// Queues input for a capture step to play, one entry per frame (see `Scripted`).
+    fn play(&mut self, input: &[Scripted]) {
+        self.script.extend(input.iter().copied());
     }
 
     // ------------------------------------------------------------------ editing
@@ -1129,6 +1297,13 @@ impl CenaApp {
         }
         if ctx.egui_wants_keyboard_input() {
             return;
+        }
+        // Shift+Space: maximizes the tab under the pointer, or restores the layout (as in Unity)
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(shift, Key::Space))) {
+            self.maximize_request = match &self.maximized {
+                Some(m) => Some(m.tab),
+                None => self.hovered_tab,
+            };
         }
         let (shift_on, cmd_on, keys) = ctx.input(|i| {
             (
@@ -3176,10 +3351,21 @@ impl eframe::App for CenaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(mut capture) = self.capture.take() {
-            let steps = capture_steps();
-            let names: Vec<&str> = steps.iter().map(|s| s.0).collect();
-            if let Tick::Setup(i) = capture.tick(&ctx, &names) {
-                (steps[i].1)(self, &ctx);
+            if self.script.is_empty() {
+                let steps = shot_scene_steps().unwrap_or_else(capture_steps);
+                let names: Vec<&str> = steps.iter().map(|s| s.0).collect();
+                if let Tick::Setup(i) = capture.tick(&ctx, &names) {
+                    (steps[i].1)(self, &ctx);
+                    if !self.script.is_empty() {
+                        self.play(&Scripted::SETTLE);
+                    }
+                }
+            } else {
+                // the step's input is still playing: the screenshot waits for it (the window stays hidden, as
+                // `Capture::tick` keeps it)
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                ctx.request_repaint();
             }
             self.capture = Some(capture);
         }
@@ -3213,20 +3399,46 @@ impl eframe::App for CenaApp {
 
         // the dockable tabs fill the rest of the window (and the detached windows)
         if let Some(a) = self.focus_tab.take() {
+            // While a tab is maximized this only brings `a` to the front of its group, ready for when the layout
+            // comes back: the maximized view stays (dragging a light on the maximized canvas asks for the Light tab
+            // on every click, and leaving the view then would move the canvas under the pointer).
             let st = self.docked.space.state_mut();
             if let Some(path) = st.find_tab(&a) {
                 let _ = st.set_active_tab(path);
             }
         }
+        // a tab of the layout dragged from a detached window brings the layout back, so its drop targets show
+        if self.maximized.is_some() && layout_dragged(&ctx, &self.docked) {
+            self.maximized = None;
+        }
+        Maximized::check(&mut self.maximized, &self.docked);
         let mut docked = std::mem::replace(&mut self.docked, crate::docking::default_layout());
+        let mut maximized = self.maximized.take();
         let style = tab_style(&ctx, &tk);
+        let title_font = egui::TextStyle::Button.resolve(&ctx.global_style());
         crate::docking::translate_labels(&mut docked);
         egui::CentralPanel::default()
             .frame(Frame::new().fill(tk.border))
             .show(ui, |ui| {
-                let mut viewer = DockViewer { app: self };
-                egui_stack::DockArea::dock(&mut docked.space, "main")
-                    .style(style.clone())
+                self.tab_titles.clear();
+                self.tab_bodies.clear();
+                self.hovered_tab = None;
+                let mut viewer = DockViewer {
+                    app: self,
+                    main: true,
+                    maximized: maximized.as_ref().map(|m| m.tab),
+                    title_font,
+                };
+                let area = match &mut maximized {
+                    // only the maximized tab, in a dock of its own: the layout stays as it was
+                    Some(m) => egui_stack::DockArea::dock(&mut m.space, MAIN_DOCK)
+                        .draggable_tabs(false)
+                        .group_handles(egui_stack::GroupHandles::NONE)
+                        .show_builtin_tab_menu(false)
+                        .group_context_menus(false),
+                    None => egui_stack::DockArea::dock(&mut docked.space, MAIN_DOCK),
+                };
+                area.style(style.clone())
                     .show_close_buttons(false)
                     .show_add_buttons(false)
                     .show_leaf_close_all_buttons(false)
@@ -3234,7 +3446,12 @@ impl eframe::App for CenaApp {
                     .show_inside(ui, &mut viewer);
             });
         {
-            let mut viewer = DockViewer { app: self };
+            let mut viewer = DockViewer {
+                app: self,
+                main: false,
+                maximized: None,
+                title_font: egui::FontId::default(),
+            };
             docked
                 .floats()
                 .style(style)
@@ -3246,6 +3463,11 @@ impl eframe::App for CenaApp {
                 .show(&ctx, &mut viewer);
         }
         self.docked = docked;
+        self.maximized = maximized;
+        if let Some(tab) = self.maximize_request.take() {
+            Maximized::toggle(&mut self.maximized, &self.docked, tab);
+            ctx.request_repaint();
+        }
         if self.animated && self.animate && self.capture.is_none() {
             ctx.request_repaint_after(std::time::Duration::from_millis(25));
         }
@@ -3269,6 +3491,84 @@ impl eframe::App for CenaApp {
         }
         eframe::set_value(storage, eframe::APP_KEY, self);
     }
+
+    /// Capture mode only: plays the step's scripted input (see `Scripted`) as real egui events.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.capture.is_none() || raw.viewport_id != egui::ViewportId::ROOT {
+            return;
+        }
+        let Some(&next) = self.script.front() else { return };
+        let pos = self.script_pointer;
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        match next {
+            Scripted::ToTitle(tab) | Scripted::ToBody(tab) => {
+                let drawn = match next {
+                    Scripted::ToTitle(_) => &self.tab_titles,
+                    _ => &self.tab_bodies,
+                };
+                // not drawn yet: try again on the next frame
+                let Some(p) = drawn.iter().find(|(t, _)| *t == tab).map(|(_, r)| r.center()) else {
+                    return;
+                };
+                self.script_pointer = p;
+                raw.events.push(egui::Event::PointerMoved(p));
+            }
+            Scripted::Click => raw.events.extend([button(true), button(false)]),
+            Scripted::RightClick => {
+                for pressed in [true, false] {
+                    raw.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Secondary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+            }
+            Scripted::Wheel(dy) => raw.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            }),
+            Scripted::ShiftSpace => {
+                raw.events.push(egui::Event::ModifiersChanged(Modifiers::SHIFT));
+                for pressed in [true, false] {
+                    raw.events.push(egui::Event::Key {
+                        key: Key::Space,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::SHIFT,
+                    });
+                }
+                raw.events.push(egui::Event::ModifiersChanged(Modifiers::NONE));
+            }
+            Scripted::Gone => raw.events.push(egui::Event::PointerGone),
+            Scripted::Hold(secs) => {
+                let time = raw.time.unwrap_or(0.0);
+                let until = *self.script_hold.get_or_insert(time + secs);
+                if time < until {
+                    return;
+                }
+                self.script_hold = None;
+            }
+        }
+        self.script.pop_front();
+    }
+}
+
+/// A tab or a tab group of the layout is being dragged (from a detached window, while a tab is maximized).
+fn layout_dragged(ctx: &egui::Context, docked: &egui_stack::Docked<Tab>) -> bool {
+    let id = docked.space.id();
+    docked.space.dragging().is_some()
+        || egui_stack::DockArea::dragged_tab(ctx, id).is_some()
+        || egui_stack::DockArea::dragged_node(ctx, id).is_some()
 }
 
 // ------------------------------------------------------------------ dockable tabs
@@ -3324,6 +3624,13 @@ fn tab_style(ctx: &egui::Context, tk: &kit::tokens::Tokens) -> egui_stack::Style
 /// Draws each tab with the app content.
 struct DockViewer<'a> {
     app: &'a mut CenaApp,
+    /// Drawing the main window's dock, or the maximized tab in its place (a detached window has nothing to
+    /// maximize: it already shows its tabs on their own).
+    main: bool,
+    /// The tab maximized in the main window, if any.
+    maximized: Option<Tab>,
+    /// Font of the tab titles (the maximized tab's title carries an icon after its name).
+    title_font: egui::FontId,
 }
 
 impl egui_stack::TabViewer for DockViewer<'_> {
@@ -3335,12 +3642,71 @@ impl egui_stack::TabViewer for DockViewer<'_> {
     }
 
     fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
+        if self.main && self.maximized == Some(*tab) {
+            // the maximized tab: its name and a "minimize" icon (the color is the tab style's)
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                tab.title_text(),
+                0.0,
+                egui::TextFormat {
+                    font_id: self.title_font.clone(),
+                    color: Color32::PLACEHOLDER,
+                    valign: Align::Center,
+                    ..Default::default()
+                },
+            );
+            job.append(
+                &Icon::Minimize2.unicode().to_string(),
+                6.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::new(12.0, kit::icons::family()),
+                    color: Color32::PLACEHOLDER,
+                    valign: Align::Center,
+                    ..Default::default()
+                },
+            );
+            return job.into();
+        }
         tab.title_text().into()
     }
 
+    fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        if !self.main {
+            return;
+        }
+        self.app.tab_titles.push((*tab, response.rect));
+        if response.double_clicked() {
+            self.app.maximize_request = Some(*tab);
+        }
+        if self.maximized == Some(*tab) {
+            let _ = response.clone().on_hover_text("Clique duplo para restaurar");
+        }
+    }
+
+    fn context_menu(&mut self, ui: &mut Ui, tab: &mut Tab, _path: egui_stack::TabPath) {
+        if !self.main {
+            return;
+        }
+        let label = if self.maximized.is_some() { "Restaurar layout" } else { "Maximizar" };
+        if ui.button(label).clicked() {
+            self.app.maximize_request = Some(*tab);
+            ui.close();
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, tab: &mut Tab) {
+        if self.main {
+            let body = ui.max_rect();
+            self.app.tab_bodies.push((*tab, body));
+            if ui.rect_contains_pointer(body) {
+                self.app.hovered_tab = Some(*tab);
+            }
+        }
+        // The same widget ids wherever the tab is drawn (its place in the layout, maximized, a detached window):
+        // its scroll positions and open sections stay as they were when it moves or is maximized.
+        let scope = UiBuilder::new().scope_id(egui::Id::unique(("cena-tab-body", *tab)));
         let app = &mut *self.app;
-        match tab {
+        ui.scope_builder(scope, |ui| match tab {
             Tab::Scene => app.screen(ui),
             Tab::Library => {
                 Frame::new()
@@ -3372,7 +3738,7 @@ impl egui_stack::TabViewer for DockViewer<'_> {
                             });
                     });
             }
-        }
+        });
     }
 
     fn is_closeable(&self, _tab: &Tab) -> bool {
