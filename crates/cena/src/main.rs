@@ -110,7 +110,7 @@ fn light_cli(args: &[String]) -> Result<(), String> {
                 .ok_or(format!("{a}: missing number"))
         };
         match a {
-            "--with" => i += 2,
+            "--with" | "--shadow-mask" => i += 2,
             "--anim" => {
                 frames = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(12);
                 i += 2;
@@ -238,6 +238,18 @@ fn light_cli(args: &[String]) -> Result<(), String> {
         );
     }
     scene::save_png(Path::new(output), m.w, m.h, &r.color, 1)?;
+    if let Some(k) = args.iter().position(|a| a == "--shadow-mask")
+        && let Some(f) = args.get(k + 1)
+    {
+        // the cast-shadow mask over the image: shadow in red
+        let mask: Vec<[u8; 4]> = r
+            .color
+            .iter()
+            .zip(&r.shadow)
+            .map(|(c, &s)| if s { [230, 40, 40, 255] } else { *c })
+            .collect();
+        scene::save_png(Path::new(f), m.w, m.h, &mask, 1)?;
+    }
     let changed = r.color.iter().zip(&m.color).filter(|(a, b)| a != b).count();
     println!(
         "LIT {output} {} x {} changed px {changed} shadowed px {} light {:.1} ms",

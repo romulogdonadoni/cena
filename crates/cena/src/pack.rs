@@ -143,6 +143,9 @@ struct PackJson {
 #[derive(Deserialize)]
 struct ModuleJson {
     meters: f64,
+    /// Thickness of the kit's walls in meters (0 = not given).
+    #[serde(default)]
+    wall_thickness: f64,
 }
 
 /// Shadow map of an object: depth as seen by the light, on a (u, v) grid with step `tx`.
@@ -232,6 +235,11 @@ pub struct Sprite {
     pub rotations: Vec<String>,
     /// Module family (floor, wall, door) or empty: a module piece moves module by module.
     pub module: String,
+    /// A door or window piece: mean point of its glass (sprite pixel x, y and depth key) and the glass's facing (world).
+    /// The sun map lays the piece flat on that plane.
+    pub glass_plane: Option<GlassPlane>,
+    /// A wall piece: the direction its inner face looks to (world, level), for the wall's thickness in the sun map.
+    pub wall_face: Option<[f64; 3]>,
     /// A light fixture (named in the pack by the exporter).
     pub lamp: Option<Lamp>,
     /// Rotated orientation of another sprite: kept out of the library.
@@ -259,6 +267,8 @@ pub struct Pack {
     pub scene: Vec<PackItem>,
     /// Grid steps in one kit module (16 = 70.7 cm); 0 without a kit.
     pub module_steps: i32,
+    /// Thickness of the kit's walls in meters (0 = not given: the walls block the sun at their inner face only).
+    pub wall_thickness: f64,
     index: HashMap<String, usize>,
 }
 
@@ -334,6 +344,68 @@ fn png(path: &Path) -> Result<(usize, usize, Vec<[u8; 4]>), String> {
 
 fn le<const N: usize>(b: &[u8], i: usize) -> [u8; N] {
     b[i * N..i * N + N].try_into().unwrap()
+}
+
+/// A door or window's glass: mean point (sprite pixel x, y and depth key) and its facing (world).
+pub type GlassPlane = ([f64; 3], [f64; 3]);
+
+/// The planes the sun map needs from a module piece (they don't change with the light): a door or window's glass plane
+/// and a wall's face direction. See [`Sprite::glass_plane`] and [`Sprite::wall_face`].
+#[allow(clippy::too_many_arguments)]
+fn face_planes(
+    cam: &Camera,
+    module: &str,
+    w: usize,
+    color: &[[u8; 4]],
+    normal: &[[f32; 3]],
+    depth_key: &[f32],
+    material: &[i16],
+    mats: &[Material],
+) -> (Option<GlassPlane>, Option<[f64; 3]>) {
+    let to_world = |n: [f32; 3]| -> [f64; 3] {
+        [0, 1, 2].map(|i| n[0] as f64 * cam.xa[i] + n[1] as f64 * cam.ya[i] + n[2] as f64 * cam.cam_z[i])
+    };
+    let unit = |v: [f64; 3]| -> Option<[f64; 3]> {
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (len > 1e-9).then(|| v.map(|x| x / len))
+    };
+    let solid = |p: usize| color[p][3] == 255 && normal[p] != [0.0; 3];
+    let glass = (module == "door")
+        .then(|| {
+            let (mut pc, mut nc, mut k) = ([0.0; 3], [0.0; 3], 0usize);
+            for p in 0..color.len() {
+                let is_glass = material[p] >= 0 && mats.get(material[p] as usize).is_some_and(|m| m.glass);
+                if solid(p) && is_glass {
+                    let at = [(p % w) as f64 + 0.5, (p / w) as f64 + 0.5, depth_key[p] as f64];
+                    let nw = to_world(normal[p]);
+                    for j in 0..3 {
+                        pc[j] += at[j];
+                        nc[j] += nw[j];
+                    }
+                    k += 1;
+                }
+            }
+            (k > 0).then(|| unit(nc).map(|n| (pc.map(|v| v / k as f64), n))).flatten()
+        })
+        .flatten();
+    // the most common level-facing normal of the piece: its inner face
+    let face = (module == "wall")
+        .then(|| {
+            let mut acc = [0.0; 3];
+            for (p, &n) in normal.iter().enumerate() {
+                if solid(p)
+                    && let Some(nw) = unit(to_world(n))
+                    && nw[2].abs() < 0.3
+                {
+                    for j in 0..3 {
+                        acc[j] += nw[j];
+                    }
+                }
+            }
+            unit([acc[0], acc[1], 0.0])
+        })
+        .flatten();
+    (glass, face)
 }
 
 /// Computes I (opaque core) and "some N8 neighbor is I", within the sprite bounds.
@@ -470,7 +542,7 @@ pub fn load(dir: &Path) -> Result<Pack, String> {
         let (bm, bt) = r.split_at(n * 2);
         let depth_key: Vec<f32> = (0..n).map(|i| f32::from_le_bytes(le::<4>(bk, i))).collect();
         let core: Vec<bool> = bi.iter().map(|&v| v != 0).collect();
-        let normal = (0..n)
+        let normal: Vec<[f32; 3]> = (0..n)
             .map(|i| {
                 [
                     f32::from_le_bytes(le::<4>(bn, i * 3)),
@@ -480,13 +552,13 @@ pub fn load(dir: &Path) -> Result<Pack, String> {
             })
             .collect();
         let part = (0..n).map(|i| i32::from_le_bytes(le::<4>(bp, i))).collect();
-        let material = (0..n).map(|i| i16::from_le_bytes(le::<2>(bm, i))).collect();
+        let material: Vec<i16> = (0..n).map(|i| i16::from_le_bytes(le::<2>(bm, i))).collect();
         let tone = if bt.len() == n {
             bt.to_vec()
         } else {
             vec![NO_TONE; n]
         };
-        let mats = s
+        let mats: Vec<Material> = s
             .ramps
             .iter()
             .enumerate()
@@ -503,6 +575,7 @@ pub fn load(dir: &Path) -> Result<Pack, String> {
                 }
             })
             .collect();
+        let (glass_plane, wall_face) = face_planes(&pj.camera, &s.module, w, &color, &normal, &depth_key, &material, &mats);
         let (i_mask, has_neighbors) = neighborhood(w, h, &color, &core);
         let px = color.iter().filter(|c| c[3] > 0).count();
         let (bbox, pivot, exact_bbox) = match (s.bbox, s.pivot) {
@@ -549,6 +622,8 @@ pub fn load(dir: &Path) -> Result<Pack, String> {
             fps: s.fps,
             glow: s.glow,
             module: s.module,
+            glass_plane,
+            wall_face,
             lamp: s.lamp,
         });
     }
@@ -569,8 +644,10 @@ pub fn load(dir: &Path) -> Result<Pack, String> {
         scene: pj.scene,
         module_steps: pj
             .module
+            .as_ref()
             .map(|m| (m.meters / pj.step.h).round() as i32)
             .unwrap_or(0),
+        wall_thickness: pj.module.as_ref().map_or(0.0, |m| m.wall_thickness),
         index,
     })
 }

@@ -8,9 +8,10 @@
 //! 1. **Direction:** each pixel's band is recomputed with the new light and the tone moves as far as the band moved.
 //!    Metal (environment reflection) and whatever emits light keep their tone.
 //! 2. **Cast shadow:** with the finishing-pass light, the render's shadow applies (shadow maps). With another direction,
-//!    it is computed on screen: from each pixel's 3D point we march toward the light and, if a scene object is in
-//!    front of the path (by depth), the pixel is in shadow. Floor and wall cast no shadow (the room is a cut-away
-//!    model).
+//!    a depth map seen from the sun is built from every pixel of every sprite (each pixel's footprint laid on its own
+//!    surface) and a pixel is in shadow if something sits nearer the sun on its line. Objects and walls cast shadow,
+//!    the floor doesn't; glass and the daylight seen through a window don't block the sun, so it comes in through the
+//!    panes and lands on the floor with the window bars in it.
 //! 3. **Intensity and color:** a lit face is multiplied by the main light; dark side, line and shadow by the ambient.
 //! 4. **Point lights and lit objects:** brighten in 3 tiers, by distance and by face direction (rings, the way an
 //!    artist paints a pool of light).
@@ -512,46 +513,376 @@ fn cache_put<K, V>(list: &mut Vec<(K, V)>, key: K, value: V) {
     list.push((key, value));
 }
 
-/// Screen-space shadow. `occluder`: the pixel can cast shadow (glass and floor don't).
-fn screen_shadow(m: &Composite, cam: &Camera, occluder: &[bool], lw: [f64; 3]) -> Vec<bool> {
+// ------------------------------------------------------------------ sun shadow map
+
+/// One occluding pixel of a sprite, ready to be drawn into the sun's depth map: its footprint (the pixel square laid on
+/// its own surface) seen from the sun. Kept small (f32): a room has a few hundred thousand of them per sun direction.
+#[derive(Clone, Copy)]
+struct Occluder {
+    /// Footprint corners in sun space (u, v).
+    uv: [[f32; 2]; 4],
+    /// The pixel's center in sun space (u, v, d = distance toward the sun).
+    center: [f32; 3],
+    /// The surface plane around the center: d = center.d + slope.0·Δu + slope.1·Δv (NaN = facing edge-on: use `dmax`).
+    slope: [f32; 2],
+    /// Range of d over the footprint: the plane is never read outside it.
+    dmin: f32,
+    dmax: f32,
+    item: i32,
+    /// Surface normal (world; NaN when the pixel has none), to tell a concave corner from a convex edge.
+    normal: [f32; 3],
+}
+
+impl Occluder {
+    /// Distance toward the sun at (u, v): on its plane, within its footprint's range.
+    fn d_at(&self, u: f64, v: f64) -> f64 {
+        let (dmin, dmax) = (self.dmin as f64, self.dmax as f64);
+        if self.slope[0].is_nan() {
+            return dmax;
+        }
+        let d = self.center[2] as f64
+            + self.slope[0] as f64 * (u - self.center[0] as f64)
+            + self.slope[1] as f64 * (v - self.center[1] as f64);
+        d.clamp(dmin, dmax)
+    }
+}
+
+/// Which side of the edge a→b the point p lies on (sign of the cross product).
+fn edge_side(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+}
+
+/// The point inside a convex quad of either winding.
+fn in_quad(q: &[[f64; 2]; 4], p: [f64; 2]) -> bool {
+    let e = [0, 1, 2, 3].map(|j| edge_side(q[j], q[(j + 1) % 4], p));
+    e.iter().all(|&x| x >= 0.0) || e.iter().all(|&x| x <= 0.0)
+}
+
+/// Sun shadow from a depth map seen from the sun (a shadow map), built from every pixel of every sprite, not only the
+/// ones that stay visible on screen: a wall hidden behind a sofa still blocks the sun. The walls cast shadow (the floor
+/// doesn't), glass lets the light through and the view out of a window (daylight backdrop) is not in the way, so the sun
+/// comes in through the panes and lands on the floor with the window bars in it.
+fn sun_shadow_map(
+    lib: &Library,
+    items: &[Item],
+    m: &Composite,
+    cam: &Camera,
+    lw: [f64; 3],
+) -> Vec<bool> {
     let (w, h, n) = (m.w, m.h, m.w * m.h);
-    let sx = dot(lw, cam.xa) * cam.ppm;
-    let sy = -dot(lw, cam.ya) * cam.ppm;
-    let dz = dot(lw, cam.cam_z);
-    let smax = sx.abs().max(sy.abs());
-    let step = if smax < 0.5 { 0.02 } else { 1.0 / smax };
-    let n_steps = ((2.5 / step) as usize).min(600);
-    const BIAS: f64 = 0.03;
-    const THICKNESS: f64 = 0.55;
-    let shd: Vec<bool> = crate::par::map(n, |q| {
+    let profile = std::env::var_os("CENA_PROFILE").is_some();
+    let mut t = std::time::Instant::now();
+    let mut mark = |stage: &str| {
+        if profile {
+            eprintln!(
+                "PROFILE sun map {stage} {:.2} ms",
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        t = std::time::Instant::now();
+    };
+    let l = norm(lw);
+    // sun space: u, v across the light, d toward the sun
+    let up = if l[2].abs() > 0.95 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let ua = norm(cross(up, l));
+    let va = cross(l, ua);
+    let to_sun = |p: [f64; 3]| [dot(p, ua), dot(p, va), dot(p, l)];
+    let ppm = cam.ppm;
+    let world = |gx: f64, gy: f64, key: f64| -> [f64; 3] {
+        let (xx, yy) = (gx / ppm, -gy / ppm);
+        [0, 1, 2].map(|i| xx * cam.xa[i] + yy * cam.ya[i] + key * cam.cam_z[i])
+    };
+    // occluders: each placed sprite's own pixels
+    struct Src<'a> {
+        s: &'a Sprite,
+        gx: i32,
+        gy: i32,
+        koff: f64,
+        item: i32,
+        /// A door or window in a wall (point and normal of its glass): it is laid flat on its glass plane, whole
+        /// except the glass. The sprite only holds what the camera sees, and the part of the leaf hidden behind the
+        /// jamb would otherwise let the sun through the wood.
+        portal: Option<([f64; 3], [f64; 3])>,
+        /// A wall piece of a pack that gives its wall thickness: the wall also blocks at its outer face (its pixels
+        /// moved back by the thickness), so the sun can't slip in between the head of an opening and the door in it.
+        back: Option<[f64; 3]>,
+    }
+    let mut srcs: Vec<Src> = Vec::new();
+    for (i, it) in items.iter().enumerate() {
+        if !it.settings.casts_shadow {
+            continue;
+        }
+        let Some((p, s)) = lib.resolve(it) else {
+            continue;
+        };
+        let pk = &lib.packs[p];
+        let sp = &pk.sprites[s];
+        let (gx, gy, koff, _) = crate::scene::placement(pk, sp, it.pos);
+        let portal = sp.glass_plane.and_then(|(lp, nrm)| {
+            (dot(nrm, cam.cam_z).abs() > 0.2)
+                .then(|| (world(gx as f64 + lp[0], gy as f64 + lp[1], lp[2] + koff as f64), nrm))
+        });
+        let back = sp
+            .wall_face
+            .filter(|_| pk.wall_thickness > 0.0)
+            .map(|f| f.map(|v| -v * pk.wall_thickness));
+        srcs.push(Src {
+            s: sp,
+            gx,
+            gy,
+            koff: koff as f64,
+            item: i as i32,
+            portal,
+            back,
+        });
+    }
+    // every opaque pixel of every source; outline pixels don't block: their depth is a neighbor's guess, and on a
+    // casing's edge they shaded the wall beside it in dashes
+    let mut cand: Vec<(u32, u32)> = Vec::new();
+    for (k, src) in srcs.iter().enumerate() {
+        let s = src.s;
+        for p in 0..s.w * s.h {
+            if s.color[p][3] == 255 && s.depth_key[p].is_finite() && s.core[p] {
+                cand.push((k as u32, p as u32));
+            }
+        }
+    }
+    mark(&format!("candidates {}", cand.len()));
+    // one occluding pixel, moved by `shift` (a wall's outer face)
+    let occluder = |k: usize, p: usize, shift: [f64; 3]| -> Option<Occluder> {
+        let src = &srcs[k];
+        let s = src.s;
+        let mt = material_of(s, p);
+        if mt.is_some_and(|mt| mt.glass || (mt.emissive && mt.window)) {
+            return None;
+        }
+        let nc = s.normal[p];
+        let mut nw = (nc != [0.0; 3]).then(|| norm(cam_to_world(cam, nc.map(|x| x as f64))));
+        // the floor casts no shadow; a wall piece casts with every face (its skirting top too, or the sun would leak
+        // along the floor line); a one-piece shell (older packs) tells floor from wall by the normal
+        if s.module == "floor"
+            || s.kind == Kind::Backdrop && s.module != "wall" && nw.is_none_or(|nw| nw[2] >= 0.7)
+        {
+            return None;
+        }
+        let (x, y) = (
+            (src.gx + (p % s.w) as i32) as f64,
+            (src.gy + (p / s.w) as i32) as f64,
+        );
+        let mut key = s.depth_key[p] as f64 + src.koff;
+        if let Some((pc, pn)) = src.portal {
+            // a door or window: flat on its glass plane, along the view axis
+            let b = world(x + 0.5, y + 0.5, key);
+            key += dot([0, 1, 2].map(|i| pc[i] - b[i]), pn) / dot(cam.cam_z, pn);
+            nw = Some(pn);
+        }
+        let c = world(x + 0.5, y + 0.5, key);
+        // the pixel square laid on its surface: each corner moved along the view axis onto the plane
+        let lim = 2.5 / ppm;
+        let den = nw.map_or(0.0, |nw| dot(cam.cam_z, nw));
+        let corner = |cx: f64, cy: f64| -> [f64; 3] {
+            let b = world(cx, cy, key);
+            let t = match nw {
+                Some(nw) if den.abs() >= 1e-3 => {
+                    (dot([0, 1, 2].map(|i| c[i] - b[i]), nw) / den).clamp(-lim, lim)
+                }
+                _ => 0.0,
+            };
+            [0, 1, 2].map(|i| b[i] + t * cam.cam_z[i] + shift[i])
+        };
+        let cs = [
+            corner(x, y),
+            corner(x + 1.0, y),
+            corner(x + 1.0, y + 1.0),
+            corner(x, y + 1.0),
+        ]
+        .map(to_sun);
+        let c = to_sun([0, 1, 2].map(|i| c[i] + shift[i]));
+        let (dmin, dmax) = cs
+            .iter()
+            .fold((f64::MAX, f64::MIN), |a, q| (a.0.min(q[2]), a.1.max(q[2])));
+        // n·(u ua + v va + d l) = const  ->  ∂d/∂u = -n·ua / n·l, ∂d/∂v = -n·va / n·l
+        let slope = nw
+            .map(|nw| (dot(l, nw), nw))
+            .filter(|(ln, _)| ln.abs() > 0.08)
+            .map_or([f32::NAN; 2], |(ln, nw)| {
+                [(-dot(nw, ua) / ln) as f32, (-dot(nw, va) / ln) as f32]
+            });
+        Some(Occluder {
+            uv: cs.map(|q| [q[0] as f32, q[1] as f32]),
+            center: c.map(|v| v as f32),
+            slope,
+            dmin: dmin as f32,
+            dmax: dmax as f32,
+            item: src.item,
+            normal: nw.map_or([f32::NAN; 3], |v| v.map(|x| x as f32)),
+        })
+    };
+    let occs: Vec<Occluder> = crate::par::collect(cand.len(), |ci, out| {
+        let (k, p) = (cand[ci].0 as usize, cand[ci].1 as usize);
+        out.extend(occluder(k, p, [0.0; 3]));
+        if let Some(b) = srcs[k].back {
+            out.extend(occluder(k, p, b));
+        }
+    });
+    mark(&format!("occluders {}", occs.len()));
+    // receivers: the visible pixels, in sun space
+    let recv: Vec<Option<[f64; 3]>> = crate::par::map(n, |q| {
         if m.color[q][3] == 0 || m.item[q] < 0 {
+            return None;
+        }
+        point(m, cam, q).map(to_sun)
+    });
+    if occs.is_empty() {
+        return vec![false; n];
+    }
+    // the map covers the receivers (an occluder outside them shades nothing), cells of one pixel's size
+    let (mut u0, mut v0, mut u1, mut v1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for r in recv.iter().flatten() {
+        u0 = u0.min(r[0]);
+        v0 = v0.min(r[1]);
+        u1 = u1.max(r[0]);
+        v1 = v1.max(r[1]);
+    }
+    if u0 > u1 {
+        return vec![false; n];
+    }
+    let mut cell = 1.0 / ppm;
+    let pad = 2.0 * cell;
+    let (u0, v0) = (u0 - pad, v0 - pad);
+    let (mut gw, mut gh) = (
+        ((u1 + pad - u0) / cell).ceil() as usize,
+        ((v1 + pad - v0) / cell).ceil() as usize,
+    );
+    while gw * gh > 16_000_000 {
+        cell *= 1.5;
+        gw = ((u1 + pad - u0) / cell).ceil() as usize;
+        gh = ((v1 + pad - v0) / cell).ceil() as usize;
+    }
+    // each occluder fills the cells whose centers fall in its footprint grown by a third of a cell (in cell units), so
+    // neighbors leave no crack; one smaller than a cell fills its nearest cell whole
+    const GROW: f64 = 0.35;
+    let grown = |o: &Occluder| -> [[f64; 2]; 4] {
+        let cu = o.uv.iter().map(|c| c[0] as f64).sum::<f64>() / 4.0;
+        let cv = o.uv.iter().map(|c| c[1] as f64).sum::<f64>() / 4.0;
+        o.uv.map(|c| {
+            let (du, dv) = ((c[0] as f64 - cu) / cell, (c[1] as f64 - cv) / cell);
+            let len = (du * du + dv * dv).sqrt().max(1e-9);
+            [
+                (c[0] as f64 - u0) / cell + du / len * GROW,
+                (c[1] as f64 - v0) / cell + dv / len * GROW,
+            ]
+        })
+    };
+    // cell range of each occluder: x0, x1, y0, y1 (whole = smaller than a cell, x0 > x1 = off the map)
+    let spans: Vec<([i32; 4], bool)> = crate::par::map(occs.len(), |i| {
+        let q = grown(&occs[i]);
+        let (qx0, qx1) = q
+            .iter()
+            .fold((f64::MAX, f64::MIN), |a, c| (a.0.min(c[0]), a.1.max(c[0])));
+        let (qy0, qy1) = q
+            .iter()
+            .fold((f64::MAX, f64::MIN), |a, c| (a.0.min(c[1]), a.1.max(c[1])));
+        let r = [
+            (qx0 - 0.5).ceil().max(0.0) as i32,
+            ((qx1 - 0.5).floor() as i64).min(gw as i64 - 1) as i32,
+            (qy0 - 0.5).ceil().max(0.0) as i32,
+            ((qy1 - 0.5).floor() as i64).min(gh as i64 - 1) as i32,
+        ];
+        if r[0] <= r[1] && r[2] <= r[3] {
+            return (r, false);
+        }
+        let (ix, iy) = (
+            ((qx0 + qx1) / 2.0).floor() as i64,
+            ((qy0 + qy1) / 2.0).floor() as i64,
+        );
+        if ix >= 0 && iy >= 0 && ix < gw as i64 && iy < gh as i64 {
+            ([ix as i32, ix as i32, iy as i32, iy as i32], true)
+        } else {
+            ([1, 0, 1, 0], true)
+        }
+    });
+    let mut rows: Vec<Vec<u32>> = vec![Vec::new(); gh];
+    for (i, (r, _)) in spans.iter().enumerate() {
+        if r[0] <= r[1] && r[2] <= r[3] {
+            for iy in r[2]..=r[3] {
+                rows[iy as usize].push(i as u32);
+            }
+        }
+    }
+    mark(&format!("spans, grid {gw} x {gh}"));
+    // per cell: the nearest occluder to the sun (its index; its depth at the cell's center decides)
+    let filled: Vec<Vec<u32>> = crate::par::map(gh, |iy| {
+        let mut top = vec![f64::NEG_INFINITY; gw];
+        let mut top_i = vec![u32::MAX; gw];
+        for &i in &rows[iy] {
+            let (o, (r, whole)) = (&occs[i as usize], &spans[i as usize]);
+            let q = (!whole).then(|| grown(o));
+            for ix in r[0]..=r[1] {
+                let pc = [ix as f64 + 0.5, iy as f64 + 0.5];
+                let d = match &q {
+                    None => o.dmax as f64,
+                    Some(q) if in_quad(q, pc) => o.d_at(u0 + pc[0] * cell, v0 + pc[1] * cell),
+                    Some(_) => continue,
+                };
+                let k = ix as usize;
+                if d > top[k] {
+                    top[k] = d;
+                    top_i[k] = i;
+                }
+            }
+        }
+        top_i
+    });
+    let top_i: Vec<u32> = filled.into_iter().flatten().collect();
+    mark("raster");
+    // a pixel is in shadow if the cell's nearest occluder, read at the receiver's own point (on its plane, within its
+    // footprint's range: on a wall the sun grazes the depth changes fast across a cell, and a surface read at the cell's
+    // center shaded itself and its coplanar neighbor in dashes), sits nearer the sun by more than a small gap.
+    // The gap is 1.2 cm where the receiver's point is inside the occluder's own footprint (not the grown one: that
+    // reached past a wall's top edge onto the cap and shaded it in specks); within one object only across a concave
+    // corner (the receiver in front of the occluder's face: a wall corner of a one-piece shell came out lit in dashes
+    // with a larger gap), not at a convex edge, where the front face's pixel square reaches over the edge onto the face
+    // beside it. Elsewhere in the cell: 4.5 cm within one object (a curved face must not shade itself), 2 cm otherwise.
+    let shd: Vec<bool> = crate::par::map(n, |q| {
+        let Some(r) = recv[q] else { return false };
+        let (ix, iy) = (((r[0] - u0) / cell).floor(), ((r[1] - v0) / cell).floor());
+        if ix < 0.0 || iy < 0.0 || ix as usize >= gw || iy as usize >= gh {
             return false;
         }
-        let z = m.depth_key[q];
-        if !z.is_finite() {
+        let i = top_i[iy as usize * gw + ix as usize];
+        if i == u32::MAX {
             return false;
         }
-        let (qx, qy) = ((q % w) as f64, (q / w) as f64);
-        for k in 2..n_steps {
-            let s = step * k as f64;
-            let (ix, iy) = ((qx + sx * s).round(), (qy + sy * s).round());
-            if ix < 0.0 || iy < 0.0 || ix >= w as f64 || iy >= h as f64 {
-                break;
-            }
-            let r = iy as usize * w + ix as usize;
-            if !occluder[r] || m.item[r] == m.item[q] && k < 4 {
-                continue;
-            }
-            let zs = m.depth_key[r];
-            if !zs.is_finite() {
-                continue;
-            }
-            let zk = z + dz * s;
-            if zs > zk + BIAS && zs - zk < THICKNESS {
-                return true;
-            }
-        }
-        false
+        let o = &occs[i as usize];
+        let item = m.item[q];
+        let inside = in_quad(&o.uv.map(|c| [c[0] as f64, c[1] as f64]), [r[0], r[1]]);
+        let concave = o.item != item
+            || !o.normal[0].is_nan() && {
+                // the receiver in front of the occluder's face
+                let rel = [0, 1, 2].map(|j| r[j] - o.center[j] as f64);
+                let rel_w = [0, 1, 2].map(|j| rel[0] * ua[j] + rel[1] * va[j] + rel[2] * l[j]);
+                dot(rel_w, o.normal.map(|v| v as f64)) >= 0.004
+            };
+        let gap = if inside && concave {
+            0.012
+        } else if o.item == item {
+            0.045
+        } else {
+            0.02
+        };
+        o.d_at(r[0], r[1]) > r[2] + gap
     });
     // cleanup as in the composite: stray shadow goes, 1 px holes close (within the same item)
     let mut out = shd.clone();
@@ -977,20 +1308,7 @@ pub fn illuminate(
         if let Some(hit) = cache_get(&mut cache.shadow, &key, |v| v.len() == n) {
             hit
         } else {
-            // shadow casters: the objects (except glass) and the walls; not the floor
-            let occluder: Vec<bool> = crate::par::map(n, |q| {
-                casts_shadow(q) && sprite_of(q).is_some_and(|(s, p)| {
-                    if material_of(s, p).is_some_and(|mt| mt.glass) {
-                        return false;
-                    }
-                    if s.kind == Kind::Backdrop {
-                        let nw = cam_to_world(cam, s.normal[p].map(|v| v as f64));
-                        return nw[2] < 0.7;
-                    }
-                    true
-                })
-            });
-            let fresh = screen_shadow(m, cam, &occluder, lw);
+            let fresh = sun_shadow_map(lib, items, m, cam, lw);
             cache_put(&mut cache.shadow, key, fresh.clone());
             fresh
         }

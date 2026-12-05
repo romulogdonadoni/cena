@@ -50,6 +50,40 @@ pub fn map<T: Send + Clone + Default>(n: usize, f: impl Fn(usize) -> T + Sync) -
     v
 }
 
+/// Every index's outputs (`f` pushes zero or more per index) in index order, in parallel: each thread gathers its own
+/// run of indices, so nothing the size of the input is allocated up front.
+pub fn collect<T: Send>(n: usize, f: impl Fn(usize, &mut Vec<T>) + Sync) -> Vec<T> {
+    let t = threads().min(n / MIN_PER_THREAD).max(1);
+    if t == 1 {
+        let mut v = Vec::new();
+        for i in 0..n {
+            f(i, &mut v);
+        }
+        return v;
+    }
+    let chunk = n.div_ceil(t);
+    let f = &f;
+    let parts: Vec<Vec<T>> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..t)
+            .map(|c| {
+                s.spawn(move || {
+                    let mut v = Vec::new();
+                    for i in c * chunk..((c + 1) * chunk).min(n) {
+                        f(i, &mut v);
+                    }
+                    v
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().expect("worker thread")).collect()
+    });
+    let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    for p in parts {
+        out.extend(p);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -59,5 +93,20 @@ mod tests {
         let seq: Vec<u64> = (0..n).map(f).collect();
         assert_eq!(super::map(n, f), seq);
         assert_eq!(super::map(7, f), (0..7).map(f).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn collect_keeps_index_order() {
+        let n = 50_001;
+        let push = |i: usize, out: &mut Vec<usize>| {
+            for k in 0..i % 3 {
+                out.push(i * 10 + k);
+            }
+        };
+        let mut seq = Vec::new();
+        for i in 0..n {
+            push(i, &mut seq);
+        }
+        assert_eq!(super::collect(n, push), seq);
     }
 }
